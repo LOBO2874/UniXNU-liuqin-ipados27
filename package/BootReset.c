@@ -117,6 +117,14 @@ static int platform_halt_restart(unsigned type) {
   if ((type == kPEPanicRestartCPU || type == kPEPanicRestartCPUNoCallouts) && in_shutdown) {
     if (&boot_log_panic_flush) boot_log_panic_flush();
     if (&sheng_display_standby_notify) sheng_display_standby_notify(true);
+    if (reboot_fastboot) {
+      if (halt_maps_ready) {
+        uint8_t before = 0xff, after = 0xff;
+        int rc = br_set_bootloader(halt_maps.obs, halt_maps.chn, &halt_maps.a, halt_maps.f.apid, &before, &after);
+        IOLog("[power] reboot-fastboot (in-shutdown panic): cell %02x -> %02x rc=%d\n", before, after, rc);
+      }
+      if (platform_reset_available) return platform_power_invoke(BootPowerReset);
+    }
     if (platform_off_available) return platform_power_invoke(BootPowerOff);
     for (;;) __asm__ volatile("wfe");
   }
@@ -176,6 +184,11 @@ void boot_reset_install_platform(void) {
   if (!halt_maps_rc && halt_maps.f.owner != halt_maps.a.ee) halt_maps_rc = 5;
   halt_maps_ready = !halt_maps_rc;
   IOLog("[power] halt maps rc=%d apid=%d\n", halt_maps_rc, halt_maps.f.apid);
+  if (reboot_fastboot && halt_maps_ready) {
+    uint8_t before = 0xff, after = 0xff;
+    int rc = br_set_bootloader(halt_maps.obs, halt_maps.chn, &halt_maps.a, halt_maps.f.apid, &before, &after);
+    IOLog("[power] reboot-fastboot boot-mark: cell %02x -> %02x rc=%d\n", before, after, rc);
+  }
   platform_off_available = (int32_t)psci(PsciFeatures, BootPowerOff) >= 0;
   platform_reset_available = (int32_t)psci(PsciFeatures, BootPowerReset) >= 0;
   int (*expected)(unsigned) = NULL;
