@@ -1,0 +1,17 @@
+diff --git a/bsd/kern/kern_trustcache.c b/bsd/kern/kern_trustcache.c
+--- a/bsd/kern/kern_trustcache.c
++++ b/bsd/kern/kern_trustcache.c
+@@ -554,8 +554,11 @@ decl_lck_rw_data(, trust_cache_rt_lock);
+ 
+ /* Immutable part of the runtime */
+ /* Not read only: AMFI links a module loaded after lockdown (appsync_trust_user_code) into a list head stored here. */
+-TrustCacheRuntime_t trust_cache_rt_storage;
+-SECURITY_READ_ONLY_LATE(TrustCacheRuntime_t*) trust_cache_rt = &trust_cache_rt_storage;
++struct {
++	TrustCacheRuntime_t runtime;
++	uint64_t reserved[8];
++} trust_cache_rt_storage;
++SECURITY_READ_ONLY_LATE(TrustCacheRuntime_t*) trust_cache_rt = &trust_cache_rt_storage.runtime;
+ 
+ /* Mutable part of the runtime */
+ /*
