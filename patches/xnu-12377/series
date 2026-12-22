@@ -27,3 +27,4 @@ liuqin-union-one-volume.patch
 liuqin-union-mkdir-eexist.patch
 liuqin-trustcache-rt-pad.patch
 liuqin-bindfs-stable-fsid-uuid.patch
+iokit-platform-serial-string.patch
