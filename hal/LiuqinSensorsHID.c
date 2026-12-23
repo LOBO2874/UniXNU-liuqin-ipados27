@@ -359,6 +359,7 @@ typedef struct {
     id device;       /* unretained singleton MTLDevice */
     id shadow_buf;   /* retained NBBuffer */
     id dst_buf;      /* retained NBBuffer wrapping IOSurface */
+    id dst_tex;      /* retained NBTexture (1800x2880 rot=0) on dst_buf for backdrop sampling */
     void *surface;   /* CFRetained IOSurfaceRef */
     uint32_t rot;    /* 1, 2, or 3 */
     uint32_t dw;
@@ -368,21 +369,23 @@ typedef struct {
 } rot_tex_slot_t;
 
 typedef struct {
-    id cmd_buf;      /* unretained key (removed in commit/dealloc) */
+    id encoder;      /* unretained NBRenderEncoder key (removed in endEncoding/dealloc) */
+    id cmd_buf;      /* unretained NBCommandBuffer */
     id tex;          /* unretained key into g_rot_slots */
-} rot_cmd_slot_t;
+} rot_enc_slot_t;
 
 #define MAX_ROT_TEX_SLOTS 32
-#define MAX_ROT_CMD_SLOTS 64
+#define MAX_ROT_ENC_SLOTS 64
 
 static pthread_mutex_t g_rot_lock = PTHREAD_MUTEX_INITIALIZER;
 static rot_tex_slot_t g_rot_slots[MAX_ROT_TEX_SLOTS];
-static rot_cmd_slot_t g_cmd_slots[MAX_ROT_CMD_SLOTS];
+static rot_enc_slot_t g_enc_slots[MAX_ROT_ENC_SLOTS];
 static id g_rot_pipe[4] = {NULL, NULL, NULL, NULL};
 static bool g_rot_pipe_attempted = false;
 static uint32_t g_nb_hooked_mask = 0;
 static int g_rot_create_log_budget = 12;
 static int g_rot_dispatch_log_budget = 8;
+static int g_rot_swap_log_budget = 12;
 
 static size_t (*pIOSurfaceGetWidth)(void *) = NULL;
 static size_t (*pIOSurfaceGetHeight)(void *) = NULL;
@@ -394,8 +397,9 @@ static id (*pNativeBridgeMetalLibraryWithAir)(const void *, size_t) = NULL;
 
 static id (*g_orig_new_tex_iosurface)(id, SEL, id, void *, unsigned long) = NULL;
 static id (*g_orig_cb_render_encoder)(id, SEL, id) = NULL;
-static void (*g_orig_cb_commit)(id, SEL) = NULL;
 static void (*g_orig_cb_dealloc)(id, SEL) = NULL;
+static void (*g_orig_re_end_encoding)(id, SEL) = NULL;
+static void (*g_orig_enc_texture)(id, SEL, id, unsigned long, uint32_t) = NULL;
 static unsigned long (*g_orig_tex_rotation)(id, SEL) = NULL;
 static void *(*g_orig_tex_iosurface)(id, SEL) = NULL;
 static void (*g_orig_tex_dealloc)(id, SEL) = NULL;
@@ -543,10 +547,16 @@ hook_new_tex_iosurface(id self, SEL _cmd, id desc, void *surface, unsigned long 
     id shadow_tex = ((id (*)(id, SEL, id, unsigned long, unsigned long))objc_msgSend)(
         shadow_buf, sel_registerName("newTextureWithDescriptor:offset:bytesPerRow:"),
         d_copy, 0UL, (unsigned long)src_row);
+    ((void (*)(id, SEL, unsigned long))objc_msgSend)(d_copy, sel_registerName("setWidth:"), (unsigned long)dw);
+    ((void (*)(id, SEL, unsigned long))objc_msgSend)(d_copy, sel_registerName("setHeight:"), (unsigned long)dh);
+    id dst_tex = ((id (*)(id, SEL, id, unsigned long, unsigned long))objc_msgSend)(
+        dst_buf, sel_registerName("newTextureWithDescriptor:offset:bytesPerRow:"),
+        d_copy, 0UL, (unsigned long)dst_row);
     ((void (*)(id, SEL))objc_msgSend)(d_copy, sel_registerName("release"));
 
     if (!shadow_tex) {
         SEL sel_rel = sel_registerName("release");
+        if (dst_tex) ((void (*)(id, SEL))objc_msgSend)(dst_tex, sel_rel);
         ((void (*)(id, SEL))objc_msgSend)(shadow_buf, sel_rel);
         ((void (*)(id, SEL))objc_msgSend)(dst_buf, sel_rel);
         return g_orig_new_tex_iosurface(self, _cmd, desc, surface, plane);
@@ -560,6 +570,7 @@ hook_new_tex_iosurface(id self, SEL _cmd, id desc, void *surface, unsigned long 
             g_rot_slots[i].device = self;
             g_rot_slots[i].shadow_buf = shadow_buf;
             g_rot_slots[i].dst_buf = dst_buf;
+            g_rot_slots[i].dst_tex = dst_tex;
             g_rot_slots[i].surface = (void *)CFRetain(surface);
             g_rot_slots[i].rot = (uint32_t)rot;
             g_rot_slots[i].dw = (uint32_t)dw;
@@ -575,6 +586,7 @@ hook_new_tex_iosurface(id self, SEL _cmd, id desc, void *surface, unsigned long 
     if (!stored) {
         SEL sel_rel = sel_registerName("release");
         ((void (*)(id, SEL))objc_msgSend)(shadow_tex, sel_rel);
+        if (dst_tex) ((void (*)(id, SEL))objc_msgSend)(dst_tex, sel_rel);
         ((void (*)(id, SEL))objc_msgSend)(shadow_buf, sel_rel);
         ((void (*)(id, SEL))objc_msgSend)(dst_buf, sel_rel);
         return g_orig_new_tex_iosurface(self, _cmd, desc, surface, plane);
@@ -582,8 +594,8 @@ hook_new_tex_iosurface(id self, SEL _cmd, id desc, void *surface, unsigned long 
 
     if (__atomic_fetch_sub(&g_rot_create_log_budget, 1, __ATOMIC_RELAXED) > 0) {
         os_log_error(OS_LOG_DEFAULT,
-            "LiuqinSensorsHID: shadow rotated tex=%p rot=%lu %lux%lu -> surf %zux%zu",
-            shadow_tex, rot, sw, sh, dw, dh);
+            "LiuqinSensorsHID: shadow rotated tex=%p dst_tex=%p rot=%lu %lux%lu -> surf %zux%zu",
+            shadow_tex, dst_tex, rot, sw, sh, dw, dh);
     }
     return shadow_tex;
 }
@@ -591,6 +603,7 @@ hook_new_tex_iosurface(id self, SEL _cmd, id desc, void *surface, unsigned long 
 static id
 hook_cb_render_encoder(id self, SEL _cmd, id rp_desc)
 {
+    id match_tex = NULL;
     if (rp_desc) {
         id ca = ((id (*)(id, SEL))objc_msgSend)(rp_desc, sel_registerName("colorAttachments"));
         id att0 = ca ? ((id (*)(id, SEL, unsigned long))objc_msgSend)(ca, sel_registerName("objectAtIndexedSubscript:"), 0UL) : NULL;
@@ -601,7 +614,6 @@ hook_cb_render_encoder(id self, SEL _cmd, id rp_desc)
             if (((BOOL (*)(id, SEL, SEL))objc_msgSend)(tex, sel_registerName("respondsToSelector:"), sel_parent)) {
                 parent = ((id (*)(id, SEL))objc_msgSend)(tex, sel_parent);
             }
-            id match_tex = NULL;
             pthread_mutex_lock(&g_rot_lock);
             for (int i = 0; i < MAX_ROT_TEX_SLOTS; ++i) {
                 if (g_rot_slots[i].tex == tex || (parent && g_rot_slots[i].tex == parent)) {
@@ -609,50 +621,60 @@ hook_cb_render_encoder(id self, SEL _cmd, id rp_desc)
                     break;
                 }
             }
-            if (match_tex) {
-                int empty = -1;
-                bool exists = false;
-                for (int i = 0; i < MAX_ROT_CMD_SLOTS; ++i) {
-                    if (g_cmd_slots[i].cmd_buf == self) {
-                        g_cmd_slots[i].tex = match_tex;
-                        exists = true;
-                        break;
-                    }
-                    if (empty < 0 && g_cmd_slots[i].cmd_buf == NULL) {
-                        empty = i;
-                    }
-                }
-                if (!exists && empty >= 0) {
-                    g_cmd_slots[empty].cmd_buf = self;
-                    g_cmd_slots[empty].tex = match_tex;
-                }
-            }
             pthread_mutex_unlock(&g_rot_lock);
         }
     }
-    return g_orig_cb_render_encoder(self, _cmd, rp_desc);
+    id enc = g_orig_cb_render_encoder(self, _cmd, rp_desc);
+    if (enc && match_tex) {
+        pthread_mutex_lock(&g_rot_lock);
+        int empty = -1;
+        bool exists = false;
+        for (int i = 0; i < MAX_ROT_ENC_SLOTS; ++i) {
+            if (g_enc_slots[i].encoder == enc) {
+                g_enc_slots[i].cmd_buf = self;
+                g_enc_slots[i].tex = match_tex;
+                exists = true;
+                break;
+            }
+            if (empty < 0 && g_enc_slots[i].encoder == NULL) {
+                empty = i;
+            }
+        }
+        if (!exists && empty >= 0) {
+            g_enc_slots[empty].encoder = enc;
+            g_enc_slots[empty].cmd_buf = self;
+            g_enc_slots[empty].tex = match_tex;
+        }
+        pthread_mutex_unlock(&g_rot_lock);
+    }
+    return enc;
 }
 
 static void
-hook_cb_commit(id self, SEL _cmd)
+hook_re_end_encoding(id self, SEL _cmd)
 {
+    g_orig_re_end_encoding(self, _cmd);
+
     rot_tex_slot_t snap;
     memset(&snap, 0, sizeof(snap));
+    id cmd_buf = NULL;
     bool found = false;
     SEL sel_ret = sel_registerName("retain");
     SEL sel_rel = sel_registerName("release");
 
     pthread_mutex_lock(&g_rot_lock);
     id target_tex = NULL;
-    for (int i = 0; i < MAX_ROT_CMD_SLOTS; ++i) {
-        if (g_cmd_slots[i].cmd_buf == self) {
-            target_tex = g_cmd_slots[i].tex;
-            g_cmd_slots[i].cmd_buf = NULL;
-            g_cmd_slots[i].tex = NULL;
+    for (int i = 0; i < MAX_ROT_ENC_SLOTS; ++i) {
+        if (g_enc_slots[i].encoder == self) {
+            cmd_buf = g_enc_slots[i].cmd_buf;
+            target_tex = g_enc_slots[i].tex;
+            g_enc_slots[i].encoder = NULL;
+            g_enc_slots[i].cmd_buf = NULL;
+            g_enc_slots[i].tex = NULL;
             break;
         }
     }
-    if (target_tex) {
+    if (cmd_buf && target_tex) {
         for (int i = 0; i < MAX_ROT_TEX_SLOTS; ++i) {
             if (g_rot_slots[i].tex == target_tex) {
                 snap = g_rot_slots[i];
@@ -665,25 +687,25 @@ hook_cb_commit(id self, SEL _cmd)
     }
     pthread_mutex_unlock(&g_rot_lock);
 
-    if (found && snap.rot >= 1 && snap.rot <= 3) {
+    if (found && cmd_buf && snap.rot >= 1 && snap.rot <= 3) {
         ensure_rotate_pipelines(snap.device);
         id pipe = g_rot_pipe[snap.rot];
         if (pipe && snap.shadow_buf && snap.dst_buf) {
-            id enc = ((id (*)(id, SEL))objc_msgSend)(self, sel_registerName("computeCommandEncoder"));
-            if (enc) {
+            id cenc = ((id (*)(id, SEL))objc_msgSend)(cmd_buf, sel_registerName("computeCommandEncoder"));
+            if (cenc) {
                 uint32_t params[4] = {snap.dw, snap.dh, snap.src_stride_px, snap.dst_stride_px};
-                ((void (*)(id, SEL, id))objc_msgSend)(enc, sel_registerName("setComputePipelineState:"), pipe);
+                ((void (*)(id, SEL, id))objc_msgSend)(cenc, sel_registerName("setComputePipelineState:"), pipe);
                 ((void (*)(id, SEL, id, unsigned long, unsigned long))objc_msgSend)(
-                    enc, sel_registerName("setBuffer:offset:atIndex:"), snap.shadow_buf, 0UL, 0UL);
+                    cenc, sel_registerName("setBuffer:offset:atIndex:"), snap.shadow_buf, 0UL, 0UL);
                 ((void (*)(id, SEL, id, unsigned long, unsigned long))objc_msgSend)(
-                    enc, sel_registerName("setBuffer:offset:atIndex:"), snap.dst_buf, 0UL, 1UL);
+                    cenc, sel_registerName("setBuffer:offset:atIndex:"), snap.dst_buf, 0UL, 1UL);
                 ((void (*)(id, SEL, const void *, unsigned long, unsigned long))objc_msgSend)(
-                    enc, sel_registerName("setBytes:length:atIndex:"), params, (unsigned long)sizeof(params), 3UL);
+                    cenc, sel_registerName("setBytes:length:atIndex:"), params, (unsigned long)sizeof(params), 3UL);
                 liuqin_mtl_size_t grid = {(snap.dw + 15u) / 16u, (snap.dh + 7u) / 8u, 1UL};
                 liuqin_mtl_size_t tg = {16UL, 8UL, 1UL};
                 ((void (*)(id, SEL, liuqin_mtl_size_t, liuqin_mtl_size_t))objc_msgSend)(
-                    enc, sel_registerName("dispatchThreadgroups:threadsPerThreadgroup:"), grid, tg);
-                ((void (*)(id, SEL))objc_msgSend)(enc, sel_registerName("endEncoding"));
+                    cenc, sel_registerName("dispatchThreadgroups:threadsPerThreadgroup:"), grid, tg);
+                ((void (*)(id, SEL))objc_msgSend)(cenc, sel_registerName("endEncoding"));
                 if (__atomic_fetch_sub(&g_rot_dispatch_log_budget, 1, __ATOMIC_RELAXED) > 0) {
                     os_log_error(OS_LOG_DEFAULT, "LiuqinSensorsHID: dispatched rotate_bgra rot=%u %ux%u",
                         snap.rot, snap.dw, snap.dh);
@@ -693,17 +715,50 @@ hook_cb_commit(id self, SEL _cmd)
         if (snap.shadow_buf) ((void (*)(id, SEL))objc_msgSend)(snap.shadow_buf, sel_rel);
         if (snap.dst_buf) ((void (*)(id, SEL))objc_msgSend)(snap.dst_buf, sel_rel);
     }
-    g_orig_cb_commit(self, _cmd);
+}
+
+static void
+hook_enc_texture(id self, SEL _cmd, id texture, unsigned long index, uint32_t stage)
+{
+    if (texture) {
+        id parent = NULL;
+        SEL sel_parent = sel_registerName("parentTexture");
+        if (((BOOL (*)(id, SEL, SEL))objc_msgSend)(texture, sel_registerName("respondsToSelector:"), sel_parent)) {
+            parent = ((id (*)(id, SEL))objc_msgSend)(texture, sel_parent);
+        }
+        id replacement = NULL;
+        uint32_t r = 0;
+        pthread_mutex_lock(&g_rot_lock);
+        for (int i = 0; i < MAX_ROT_TEX_SLOTS; ++i) {
+            if ((g_rot_slots[i].tex == texture || (parent && g_rot_slots[i].tex == parent)) &&
+                g_rot_slots[i].dst_tex != NULL) {
+                replacement = g_rot_slots[i].dst_tex;
+                r = g_rot_slots[i].rot;
+                break;
+            }
+        }
+        pthread_mutex_unlock(&g_rot_lock);
+        if (replacement) {
+            if (__atomic_fetch_sub(&g_rot_swap_log_budget, 1, __ATOMIC_RELAXED) > 0) {
+                os_log_error(OS_LOG_DEFAULT,
+                    "LiuqinSensorsHID: swapped shadow_tex=%p -> dst_tex=%p stage=%u idx=%lu rot=%u",
+                    texture, replacement, stage, index, r);
+            }
+            texture = replacement;
+        }
+    }
+    g_orig_enc_texture(self, _cmd, texture, index, stage);
 }
 
 static void
 hook_cb_dealloc(id self, SEL _cmd)
 {
     pthread_mutex_lock(&g_rot_lock);
-    for (int i = 0; i < MAX_ROT_CMD_SLOTS; ++i) {
-        if (g_cmd_slots[i].cmd_buf == self) {
-            g_cmd_slots[i].cmd_buf = NULL;
-            g_cmd_slots[i].tex = NULL;
+    for (int i = 0; i < MAX_ROT_ENC_SLOTS; ++i) {
+        if (g_enc_slots[i].cmd_buf == self) {
+            g_enc_slots[i].encoder = NULL;
+            g_enc_slots[i].cmd_buf = NULL;
+            g_enc_slots[i].tex = NULL;
         }
     }
     pthread_mutex_unlock(&g_rot_lock);
@@ -743,19 +798,21 @@ hook_tex_iosurface(id self, SEL _cmd)
 static void
 hook_tex_dealloc(id self, SEL _cmd)
 {
-    id sb = NULL, db = NULL;
+    id sb = NULL, db = NULL, dt = NULL;
     void *surf = NULL;
     pthread_mutex_lock(&g_rot_lock);
-    for (int i = 0; i < MAX_ROT_CMD_SLOTS; ++i) {
-        if (g_cmd_slots[i].tex == self) {
-            g_cmd_slots[i].cmd_buf = NULL;
-            g_cmd_slots[i].tex = NULL;
+    for (int i = 0; i < MAX_ROT_ENC_SLOTS; ++i) {
+        if (g_enc_slots[i].tex == self) {
+            g_enc_slots[i].encoder = NULL;
+            g_enc_slots[i].cmd_buf = NULL;
+            g_enc_slots[i].tex = NULL;
         }
     }
     for (int i = 0; i < MAX_ROT_TEX_SLOTS; ++i) {
         if (g_rot_slots[i].tex == self) {
             sb = g_rot_slots[i].shadow_buf;
             db = g_rot_slots[i].dst_buf;
+            dt = g_rot_slots[i].dst_tex;
             surf = g_rot_slots[i].surface;
             memset(&g_rot_slots[i], 0, sizeof(g_rot_slots[i]));
             break;
@@ -764,6 +821,7 @@ hook_tex_dealloc(id self, SEL _cmd)
     pthread_mutex_unlock(&g_rot_lock);
 
     SEL sel_rel = sel_registerName("release");
+    if (dt) ((void (*)(id, SEL))objc_msgSend)(dt, sel_rel);
     if (sb) ((void (*)(id, SEL))objc_msgSend)(sb, sel_rel);
     if (db) ((void (*)(id, SEL))objc_msgSend)(db, sel_rel);
     if (surf) CFRelease(surf);
@@ -806,11 +864,9 @@ try_hook_native_metal_classes(void)
         Class c = objc_getClass("NBCommandBuffer");
         if (c) {
             Method m1 = class_getInstanceMethod(c, sel_registerName("renderCommandEncoderWithDescriptor:"));
-            Method m2 = class_getInstanceMethod(c, sel_registerName("commit"));
             Method m3 = class_getInstanceMethod(c, sel_registerName("dealloc"));
-            if (m1 && m2 && m3) {
+            if (m1 && m3) {
                 g_orig_cb_render_encoder = (id (*)(id, SEL, id))method_setImplementation(m1, (IMP)hook_cb_render_encoder);
-                g_orig_cb_commit = (void (*)(id, SEL))method_setImplementation(m2, (IMP)hook_cb_commit);
                 g_orig_cb_dealloc = (void (*)(id, SEL))method_setImplementation(m3, (IMP)hook_cb_dealloc);
                 g_nb_hooked_mask |= (1u << 2);
             }
@@ -830,6 +886,26 @@ try_hook_native_metal_classes(void)
             }
         }
     }
+    if (!(g_nb_hooked_mask & (1u << 4))) {
+        Class c = objc_getClass("NBRenderEncoder");
+        if (c) {
+            Method m = class_getInstanceMethod(c, sel_registerName("endEncoding"));
+            if (m) {
+                g_orig_re_end_encoding = (void (*)(id, SEL))method_setImplementation(m, (IMP)hook_re_end_encoding);
+                g_nb_hooked_mask |= (1u << 4);
+            }
+        }
+    }
+    if (!(g_nb_hooked_mask & (1u << 5))) {
+        Class c = objc_getClass("NBEncoder");
+        if (c) {
+            Method m = class_getInstanceMethod(c, sel_registerName("texture:index:stage:"));
+            if (m) {
+                g_orig_enc_texture = (void (*)(id, SEL, id, unsigned long, uint32_t))method_setImplementation(m, (IMP)hook_enc_texture);
+                g_nb_hooked_mask |= (1u << 5);
+            }
+        }
+    }
 
     uint32_t after = g_nb_hooked_mask;
     pthread_mutex_unlock(&g_rot_lock);
@@ -843,7 +919,7 @@ on_dyld_image_added(const struct mach_header *mh, intptr_t slide)
 {
     (void)mh;
     (void)slide;
-    if ((__atomic_load_n(&g_nb_hooked_mask, __ATOMIC_RELAXED) & 0xdu) != 0xdu) {
+    if ((__atomic_load_n(&g_nb_hooked_mask, __ATOMIC_RELAXED) & 0x3du) != 0x3du) {
         try_hook_native_metal_classes();
     }
 }
