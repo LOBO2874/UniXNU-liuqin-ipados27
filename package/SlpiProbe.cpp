@@ -62,6 +62,9 @@ extern const uint32_t native_slpi_sensors_fs_size __attribute__((weak_import));
 extern "C" {
 volatile int32_t native_slpi_stats[16];
 char native_slpi_text[96];
+extern volatile int32_t liuqin_slpi_shm[12] __attribute__((weak_import));
+extern volatile uint64_t liuqin_slpi_shm_times[2] __attribute__((weak_import));
+uint64_t mach_absolute_time(void);
 }
 
 namespace {
@@ -473,11 +476,25 @@ void snsEvent(const uint8_t *d, uint32_t n) {
                         for (uint32_t i = 0; i + 4 <= l3 && k < 3; i += 4) memcpy(&gAccel[k++], p3 + i, 4);
                     }
                 }
-                native_slpi_stats[8] = milliFromF32(gAccel[0]);
-                native_slpi_stats[9] = milliFromF32(gAccel[1]);
-                native_slpi_stats[10] = milliFromF32(gAccel[2]);
+                const int32_t ax = milliFromF32(gAccel[0]);
+                const int32_t ay = milliFromF32(gAccel[1]);
+                const int32_t az = milliFromF32(gAccel[2]);
+                const uint64_t ts = mach_absolute_time();
+                native_slpi_stats[8] = ax;
+                native_slpi_stats[9] = ay;
+                native_slpi_stats[10] = az;
                 native_slpi_stats[7] = native_slpi_stats[7] + 1;
                 if (native_slpi_stats[0] >= 30 && native_slpi_stats[0] < 33) setStage(33);
+                if (&liuqin_slpi_shm && &liuqin_slpi_shm_times) {
+                    liuqin_slpi_shm[2] = ax;
+                    liuqin_slpi_shm[3] = ay;
+                    liuqin_slpi_shm[4] = az;
+                    liuqin_slpi_shm[6] = native_slpi_stats[0];
+                    liuqin_slpi_shm[7] = native_slpi_stats[1];
+                    liuqin_slpi_shm_times[0] = ts;
+                    __sync_synchronize();
+                    liuqin_slpi_shm[0] = native_slpi_stats[7];
+                }
             } else if (msgId == 1025 && msg && gAlsFound && lo == gAlsLo && hi == gAlsHi) {
                 PbIn s2 = {msg, msgLen, 0}; uint32_t f3, w3, l3; uint64_t v3; const uint8_t *p3;
                 unsigned k = 0;
@@ -488,8 +505,16 @@ void snsEvent(const uint8_t *d, uint32_t n) {
                         for (uint32_t i = 0; i + 4 <= l3 && k < 2; i += 4) memcpy(&gAls[k++], p3 + i, 4);
                     }
                 }
-                native_slpi_stats[11] = milliFromF32(gAls[0]);
+                const int32_t mlux = milliFromF32(gAls[0]);
+                const uint64_t ts = mach_absolute_time();
+                native_slpi_stats[11] = mlux;
                 native_slpi_stats[12] = native_slpi_stats[12] + 1;
+                if (&liuqin_slpi_shm && &liuqin_slpi_shm_times) {
+                    liuqin_slpi_shm[5] = mlux;
+                    liuqin_slpi_shm_times[1] = ts;
+                    __sync_synchronize();
+                    liuqin_slpi_shm[1] = native_slpi_stats[12];
+                }
             }
         }
     }

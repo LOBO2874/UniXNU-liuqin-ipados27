@@ -970,6 +970,7 @@ sources = [
     KITS / 'AdspProbe.cpp',
     KITS / 'SlpiProbe.cpp',
     KITS / 'SlpiStd.h',
+    KITS / 'LiuqinSensorsAbi.h',
     KITS / 'AdspFirmware.c',
     KITS / 'BatteryProbe.cpp',
     KITS / 'ShengBattery.cpp',
