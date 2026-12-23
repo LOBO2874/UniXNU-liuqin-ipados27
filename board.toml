@@ -106,6 +106,7 @@ roots = [
   "com.apple.kext.AppleMatch",
   "com.apple.kext.CoreTrust",
   "com.apple.security.AppleImage4",
+  "com.apple.security.Image4",
   "com.apple.security.sandbox",
   "com.apple.iokit.IOHIDFamily",
   "com.apple.iokit.IOHIDEventDriver",
@@ -120,6 +121,13 @@ roots = [
   "com.apple.iokit.IOUSBMassStorageDriver",
   "com.apple.iokit.IOSCSIArchitectureModelFamily",
   "com.apple.iokit.IOSCSIBlockCommandsDevice",
+  "com.apple.driver.AppleDiskImages2",
+  "com.apple.driver.DiskImages",
+  "com.apple.driver.DiskImages.KernelBacked",
+  "com.apple.driver.DiskImages.FileBackingStore",
+  "com.apple.driver.DiskImages.RAMBackingStore",
+  "com.apple.driver.DiskImages.ReadWriteDiskImage",
+  "com.apple.driver.DiskImages.UDIFDiskImage",
   "!com.apple.driver.AppleOnboardSerial",
   "!com.apple.driver.AppleSMC",
 ]
@@ -246,6 +254,7 @@ kernel_args = [
   "lite=1",
   "platform-sleep=1",
   "ir3-debug=noaliastex",
+  "gpu-prime=0",
 ]
 
 [payload.runtime]
@@ -283,9 +292,16 @@ packed_data_ramdisk = true
 persistent_data = true
 unique_chip_id = "required"
 
+[adt.root.string]
+"model-number" = "23046RP50C"
+"region-info" = "CH/A"
+"regulatory-model-number" = "23046RP50C"
+
 [adt.product.string]
 model = "J820AP"
 artwork-display-gamut = "sRGB"
+"product-name" = "Xiaomi Pad 6 Pro"
+"product-description" = "Xiaomi Pad 6 Pro"
 
 [adt.product.u32]
 thin-bezel = 1
@@ -299,6 +315,8 @@ vmm-present = 1
 [adt.chosen.u32]
 # SM8475 has no Apple CTRR hardware.
 kernel-ctrr-to-be-enabled = 0
+# Required by Image4 payload auxiliary security-mode check when mounting AuthAPFS DDI.
+effective-security-mode-ap = 1
 
 [adt.chosen.bytes]
 # Development-only 48-byte boot-manifest identity (matches UniXNU-cupid bring-up)

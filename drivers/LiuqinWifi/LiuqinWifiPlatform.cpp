@@ -725,7 +725,8 @@ void worker(void *,wait_result_t) {
      initDeadline=0;net=true;native_wifi_stats[0]=10;
      native_wifi_stats[11]=(int32_t)((uint32_t)st.mac[0]<<16|(uint32_t)st.mac[1]<<8|st.mac[2]);
      native_wifi_stats[12]=(int32_t)((uint32_t)st.mac[3]<<16|(uint32_t)st.mac[4]<<8|st.mac[5]);
-     publishMacDT(st.mac);
+     // BUG-009: keep kEarlyMac in /chosen/mac-address-wifi0 so UDID stays stable across reboots
+     // instead of overwriting it with QCA6490's per-boot random MAC (00:03:7f:12:XX:YY).
      void *handle=OSMetaClass::preModLoad(g_kernel_kmod_info.name);if(!handle)goto done;
      native_wifi_net_static_init();if(OSMetaClass::postModLoad(handle)!=kIOReturnSuccess)goto done;
      sheng_wifi_net_start(st.mac);log(6,"QCA6490 station ready; starting actual scan");nw_wifi_scan(nullptr,0);

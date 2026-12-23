@@ -1,0 +1,37 @@
+Return EEXIST instead of EROFS from mkdir1at() when a directory already exists in the lower layer of a read-only union mount (e.g. /System/Developer under SystemOS MNT_UNION over rootfs).
+
+Without this, cryptexd's DDI mount fails at mkdir("/System/Developer") with EROFS (30) because CREATE lookup stops at the read-only upper SystemOS layer instead of checking the lower rootfs layer.
+--- a/bsd/vfs/vfs_syscalls.c
++++ b/bsd/vfs/vfs_syscalls.c
+@@ -10497,6 +10497,22 @@
+ continue_lookup:
+ 	error = nameiat(&nd, fd);
+ 	if (error) {
++		if (error == EROFS) {
++			/*
++			 * On a read-only union mount (SystemOS over rootfs), a CREATE
++			 * lookup stops at the upper layer and returns EROFS even when
++			 * the target already exists in the lower layer (e.g. /System/Developer).
++			 */
++			struct nameidata lnd;
++			NDINIT(&lnd, LOOKUP, OP_MKDIR, AUDITVNPATH1, segflg, path, ctx);
++			if (nameiat(&lnd, fd) == 0) {
++				nameidone(&lnd);
++				if (lnd.ni_vp != NULLVP) {
++					vnode_put(lnd.ni_vp);
++				}
++				return EEXIST;
++			}
++		}
+ 		return error;
+ 	}
+ 	dvp = nd.ni_dvp;
+@@ -10519,7 +10535,7 @@
+ 	 * it will fail in a spurious  manner.  Need to figure out if this is valid behavior.
+ 	 */
+ 	if ((error = vn_authorize_mkdir(dvp, &nd.ni_cnd, vap, ctx, NULL)) != 0) {
+-		if (error == EACCES || error == EPERM) {
++		if (error == EACCES || error == EPERM || error == EROFS) {
+ 			int error2;
+ 
+ 			nameidone(&nd);
