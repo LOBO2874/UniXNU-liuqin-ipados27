@@ -9,7 +9,7 @@
 //   - ABL cont_splash framebuffer: 0xb8000000 + 0x2b00000 (45 MiB)
 //   - ramoops: 0xa7000000 + 0x400000 (4 MiB)
 //   - UFS: 0x1d84000 (HC), 0x1d80000 (QMP v6 PHY), 256GB LUN0 userdata 0x2A1600..0x3ADF3FA
-//   - DRAM: 8GB unit, high bank 0x800000000..0x980000000 (measured 2026-12-14)
+//   - DRAM: 12GB unit, high bank 0x800000000..0xA80000000
 
 /dts-v1/;
 /include/ "sm8475.dtsi"
@@ -48,8 +48,8 @@
     };
 
     // Nominal handoff window matching sheng/cupid; DarwinBoot selects the
-    // owned window from the UEFI memory map (the 8 GB unit's high bank ends at
-    // 0x980000000, the 12 GB unit's at 0xA80000000; both start at 0x800000000).
+    // owned window from the UEFI memory map (the 12 GB unit's high bank ends at
+    // 0xA80000000, the 8 GB unit's at 0x980000000; both start at 0x800000000).
     memory@80000000 {
         device_type = "memory";
         reg = <0x0 0x80000000 0x0 0x80000000>;
