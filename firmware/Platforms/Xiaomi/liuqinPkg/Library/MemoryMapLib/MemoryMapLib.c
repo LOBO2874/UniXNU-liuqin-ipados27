@@ -9,8 +9,8 @@
   The low DDR table below is capacity-independent: the 8 GB and 12 GB units share
   the same sub-4 GiB layout (the region from bank0's end at 0xEA000000 up to
   bank1's start at 0xF1400000 is the TZApps reservation on both). Only the high
-  DRAM section differs, and it is written for the 8 GB unit, whose high bank ends
-  at 0x980000000 instead of the 12 GB unit's 0xA80000000.
+  DRAM section differs, and it is written for the 12 GB unit, whose high bank ends
+  at 0xA80000000 instead of the 8 GB unit's 0x980000000.
 
   SPDX-License-Identifier: BSD-2-Clause-Patent
 **/
@@ -53,22 +53,18 @@ gMemoryDescriptor[] = {
   {"Audio DMA",           0xF8000000,  0x00100000,  AddMem,    MEM_RES,      SYS_MEM_CAP,       Reserv,     WRITE_BACK_XN},
   {"DXE Heap",            0xF8100000,  0x07B00000,  AddMem,    SYS_MEM,      SYS_MEM_CAP,       Conv,       WRITE_BACK_XN},
 
-  // High DRAM Regions. The 8 GB unit's high bank runs 0x800000000..0x980000000
-  // (5.00 GiB, measured 2026-12-14 from /proc/device-tree/memory/reg:
-  // 0x840000000 + 0x140000000 on top of 0x800000000 + 0x39700000 and the
-  // 0x839d00000 + 0x1e00000 bank that sits inside HYP Reserved).
-  // Place the 4.0 GiB managed window at the top (0x868000000..0x980000000, +384 MiB
-  // headroom for UEFI top-down temp buffers during DarwinBoot) so DarwinWindowStart
-  // selects gPhysBase=0x868004000 and all remaining high DRAM below gPhysBase
-  // (768 MiB + 638 MiB, span 1.62 GiB <= 4 GiB) is safely probed and adopted via
-  // darwinboot-memory-outside (~5.37 GiB of high DRAM usable).
-  // The 12 GB unit needs 0x840000000+0xA7E00000 / 0x8E7E00000 / 0x8E8000000+0x198000000
+  // High DRAM Regions (12GB Xiaomi Pad 6 Pro full high bank 0x800000000..0xA80000000 = 10.00 GiB):
+  // Place the 6.0 GiB managed window at the top (0x8E8000000..0xA80000000, +384 MiB headroom for
+  // UEFI top-down temp buffers during DarwinBoot) so DarwinWindowStart selects gPhysBase=0x8E8004000
+  // and all remaining high DRAM below gPhysBase (768 MiB + 2,686 MiB, span 3.62 GiB <= 4 GiB)
+  // is safely probed and adopted via darwinboot-memory-outside (~9.37 GiB / ~10.06 GB total).
+  // The 8 GB unit needs 0x840000000+0x27E00000 / 0x867E00000 / 0x868000000+0x118000000
   // here instead; keep owned_memory_size in board.toml in step with this table.
   {"DRAM High Low",       0x800000000, 0x30000000,  AddMem,    SYS_MEM,      SYS_MEM_CAP,       Conv,       WRITE_BACK_XN},
   {"HYP Reserved",        0x830000000, 0x10000000,  AddMem,    SYS_MEM,      SYS_MEM_CAP,       Reserv,     WRITE_BACK_XN},
-  {"DRAM High Outside",   0x840000000, 0x27E00000,  AddMem,    SYS_MEM,      SYS_MEM_CAP,       Conv,       WRITE_BACK_XN},
-  {"Window Split Guard",  0x867E00000, 0x00200000,  AddMem,    SYS_MEM,      SYS_MEM_CAP,       Reserv,     WRITE_BACK_XN},
-  {"DRAM High Main",      0x868000000, 0x118000000, AddMem,    SYS_MEM,      SYS_MEM_CAP,       Conv,       WRITE_BACK_XN},
+  {"DRAM High Outside",   0x840000000, 0xA7E00000,  AddMem,    SYS_MEM,      SYS_MEM_CAP,       Conv,       WRITE_BACK_XN},
+  {"Window Split Guard",  0x8E7E00000, 0x00200000,  AddMem,    SYS_MEM,      SYS_MEM_CAP,       Reserv,     WRITE_BACK_XN},
+  {"DRAM High Main",      0x8E8000000, 0x198000000, AddMem,    SYS_MEM,      SYS_MEM_CAP,       Conv,       WRITE_BACK_XN},
 
   // Other Memory Regions
   {"IMEM Base",           0x14680000,  0x0002A000,  NoHob,     MMAP_IO,      INITIALIZED,       Conv,       NS_DEVICE},

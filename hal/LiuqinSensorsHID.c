@@ -1,0 +1,1389 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// LiuqinSensorsHID.dylib — injected into backboardd on Xiaomi Pad 6 Pro (liuqin, iPadOS 27).
+// Reads live SLPI accelerometer & ambient light samples from kern.liuqin_slpi_sample and
+// publishes virtual built-in HID services ({0x20, 0x8a} DeviceOrientation with 0xff15/2 clock
+// child, {0xff00, 0x04} ALS, {0xff00, 0x03} Accelerometer) into backboardd's IOHIDEventSystem
+// so CoreMotion & SpringBoard perform live screen auto-rotation.
+#include <Block.h>
+#include <CoreFoundation/CoreFoundation.h>
+#include <dispatch/dispatch.h>
+#include <dlfcn.h>
+#include <errno.h>
+#include <mach/mach_time.h>
+#include <mach-o/dyld.h>
+#include <math.h>
+#include <objc/message.h>
+#include <objc/runtime.h>
+#include <os/log.h>
+#include <pthread.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/sysctl.h>
+#include <unistd.h>
+#include "../package/LiuqinSensorsAbi.h"
+#include "LiuqinRotateAir.h"
+
+typedef struct __IOHIDEvent *IOHIDEventRef;
+typedef struct __IOHIDEventSystemClient *IOHIDEventSystemClientRef;
+typedef struct __IOHIDServiceClient *IOHIDServiceClientRef;
+
+struct virtual_service_callbacks {
+    uint64_t version; /* 2 */
+    void (*notification)(void *target, void *refcon, IOHIDServiceClientRef service, uint32_t type, CFDictionaryRef property);
+    Boolean (*setProperty)(void *target, void *refcon, IOHIDServiceClientRef service, CFStringRef key, CFTypeRef value);
+    CFTypeRef (*copyProperty)(void *target, void *refcon, IOHIDServiceClientRef service, CFStringRef key);
+    IOHIDEventRef (*copyEvent)(void *target, void *refcon, IOHIDServiceClientRef service, uint32_t type, IOHIDEventRef matching, uint32_t options);
+    int (*setOutputEvent)(void *target, void *refcon, IOHIDServiceClientRef service, IOHIDEventRef event);
+    CFTypeRef (*copyMatchingEvent)(void *target, void *refcon, IOHIDServiceClientRef service, CFDictionaryRef matching);
+};
+
+static IOHIDEventSystemClientRef (*pIOHIDEventSystemClientCreateWithType)(CFAllocatorRef, int, CFDictionaryRef);
+static void (*pIOHIDEventSystemClientScheduleWithDispatchQueue)(IOHIDEventSystemClientRef, dispatch_queue_t);
+static IOHIDServiceClientRef (*pIOHIDVirtualServiceClientCreateWithCallbacks)(
+    IOHIDEventSystemClientRef, CFDictionaryRef, const struct virtual_service_callbacks *, void *, void *);
+static Boolean (*pIOHIDVirtualServiceClientRemove)(IOHIDServiceClientRef);
+static Boolean (*pIOHIDVirtualServiceClientDispatchEvent)(IOHIDServiceClientRef, IOHIDEventRef);
+static void (*pIOHIDEventAppendEvent)(IOHIDEventRef, IOHIDEventRef, uint32_t);
+static void (*pIOHIDEventSetIntegerValue)(IOHIDEventRef, uint32_t, CFIndex);
+static IOHIDEventRef (*pIOHIDEventCreateAccelerometerEvent)(CFAllocatorRef, uint64_t, double, double, double, uint32_t);
+static IOHIDEventRef (*pIOHIDEventCreateAmbientLightSensorEvent)(CFAllocatorRef, uint64_t, uint32_t, uint32_t);
+static IOHIDEventRef (*pIOHIDEventCreateDeviceOrientationEventWithUsage)(CFAllocatorRef, uint64_t, uint32_t, uint32_t);
+static IOHIDEventRef (*pIOHIDEventCreateVendorDefinedEvent)(
+    CFAllocatorRef, uint64_t, uint32_t, uint32_t, uint32_t, uint8_t *, CFIndex, uint32_t);
+
+#define HID_CLIENT_SIMPLE            4
+#define HID_CLIENT_RATE_CONTROLLED   3
+#define HID_PAGE_SENSOR              0x20
+#define HID_USAGE_DEVICE_ORIENTATION 0x8a
+#define HID_PAGE_APPLE_VENDOR        0xff00
+#define HID_USAGE_ACCELEROMETER      0x03
+#define HID_USAGE_AMBIENT_LIGHT      0x04
+#define FIELD_IS_BUILT_IN            0x4
+
+struct virt_service {
+    const char *label;
+    pthread_mutex_t lock;
+    CFMutableDictionaryRef properties;
+    bool opened;
+    bool is_orient;
+    int log_budget;
+};
+
+static struct liuqin_slpi_hid_diag g_diag;
+static int g_current_orient = 0;
+static uint64_t g_last_stamp = 0;
+static bool g_reemit_orient = false;
+
+/*
+ * In-process CoreMotion CMDeviceOrientationManager bridge for backboardd.
+ * On liuqin with lite=1, com.apple.locationd is disabled (to avoid XPC deadlocks
+ * and background overhead), so backboardd's CMDeviceOrientationManager never
+ * receives orientation updates over XPC from locationd. Hooking
+ * CMDeviceOrientationManager directly inside backboardd feeds our live SLPI
+ * orientation straight to BKOrientationManager while keeping the virtual HID
+ * services active for all HID clients.
+ */
+extern void *objc_autoreleasePoolPush(void);
+extern void objc_autoreleasePoolPop(void *pool);
+
+typedef void (^cm_orient_handler_t)(id orient, id error);
+
+static pthread_mutex_t g_cm_lock = PTHREAD_MUTEX_INITIALIZER;
+static id g_cm_queue = NULL;
+static void *g_cm_handler = NULL;
+static bool g_cm_active = false;
+static Class g_cls_cm_orient = NULL;
+static SEL g_sel_alloc = NULL;
+static SEL g_sel_retain = NULL;
+static SEL g_sel_release = NULL;
+static SEL g_sel_autorelease = NULL;
+static SEL g_sel_add_op_block = NULL;
+static SEL g_sel_cm_init = NULL;
+
+static double
+uptime_seconds(void)
+{
+    static mach_timebase_info_data_t tb;
+    if (tb.denom == 0) {
+        mach_timebase_info(&tb);
+    }
+    uint64_t t = mach_absolute_time();
+    return ((double)t * (double)tb.numer / (double)tb.denom) * 1e-9;
+}
+
+static id
+make_cm_orientation_obj(int orient)
+{
+    if (!g_cls_cm_orient || !g_sel_cm_init) {
+        return NULL;
+    }
+    id obj = ((id (*)(id, SEL))objc_msgSend)((id)g_cls_cm_orient, g_sel_alloc);
+    if (!obj) {
+        return NULL;
+    }
+    return ((id (*)(id, SEL, int, double))objc_msgSend)(obj, g_sel_cm_init, orient, uptime_seconds());
+}
+
+static void
+deliver_cm_orientation(int orient)
+{
+    if (orient < 1 || orient > 6) {
+        return;
+    }
+    id local_queue = NULL;
+    void *local_handler = NULL;
+
+    pthread_mutex_lock(&g_cm_lock);
+    if (g_cm_active && g_cm_handler) {
+        local_handler = _Block_copy(g_cm_handler);
+        if (g_cm_queue) {
+            local_queue = ((id (*)(id, SEL))objc_msgSend)(g_cm_queue, g_sel_retain);
+        }
+    }
+    pthread_mutex_unlock(&g_cm_lock);
+
+    if (!local_handler) {
+        if (local_queue) {
+            ((void (*)(id, SEL))objc_msgSend)(local_queue, g_sel_release);
+        }
+        return;
+    }
+
+    id obj = make_cm_orientation_obj(orient);
+    if (!obj) {
+        _Block_release(local_handler);
+        if (local_queue) {
+            ((void (*)(id, SEL))objc_msgSend)(local_queue, g_sel_release);
+        }
+        return;
+    }
+
+    cm_orient_handler_t h = (cm_orient_handler_t)local_handler;
+    void (^work)(void) = ^{
+        void *pool = objc_autoreleasePoolPush();
+        h(obj, NULL);
+        ((void (*)(id, SEL))objc_msgSend)(obj, g_sel_release);
+        _Block_release(h);
+        objc_autoreleasePoolPop(pool);
+    };
+
+    if (local_queue) {
+        ((void (*)(id, SEL, void (^)(void)))objc_msgSend)(local_queue, g_sel_add_op_block, work);
+        ((void (*)(id, SEL))objc_msgSend)(local_queue, g_sel_release);
+    } else {
+        dispatch_async(dispatch_get_main_queue(), work);
+    }
+}
+
+static BOOL
+cm_is_available(id self, SEL _cmd)
+{
+    (void)self;
+    (void)_cmd;
+    return YES;
+}
+
+static BOOL
+cm_is_active(id self, SEL _cmd)
+{
+    (void)self;
+    (void)_cmd;
+    pthread_mutex_lock(&g_cm_lock);
+    BOOL active = g_cm_active ? YES : NO;
+    pthread_mutex_unlock(&g_cm_lock);
+    return active;
+}
+
+static void
+cm_start_updates(id self, SEL _cmd, id queue, id handler)
+{
+    (void)self;
+    (void)_cmd;
+    pthread_mutex_lock(&g_cm_lock);
+    if (g_cm_handler) {
+        _Block_release(g_cm_handler);
+        g_cm_handler = NULL;
+    }
+    if (g_cm_queue) {
+        ((void (*)(id, SEL))objc_msgSend)(g_cm_queue, g_sel_release);
+        g_cm_queue = NULL;
+    }
+    if (handler) {
+        g_cm_handler = _Block_copy((const void *)handler);
+    }
+    if (queue) {
+        g_cm_queue = ((id (*)(id, SEL))objc_msgSend)(queue, g_sel_retain);
+    }
+    g_cm_active = (g_cm_handler != NULL);
+    pthread_mutex_unlock(&g_cm_lock);
+
+    int cur = __atomic_load_n(&g_current_orient, __ATOMIC_ACQUIRE);
+    os_log_error(OS_LOG_DEFAULT, "LiuqinSensorsHID: CM startUpdates queue=%p handler=%p cur=%d",
+        queue, handler, cur);
+    if (cur >= 1 && cur <= 6) {
+        deliver_cm_orientation(cur);
+    }
+}
+
+static void
+cm_stop_updates(id self, SEL _cmd)
+{
+    (void)self;
+    (void)_cmd;
+    pthread_mutex_lock(&g_cm_lock);
+    g_cm_active = false;
+    if (g_cm_handler) {
+        _Block_release(g_cm_handler);
+        g_cm_handler = NULL;
+    }
+    if (g_cm_queue) {
+        ((void (*)(id, SEL))objc_msgSend)(g_cm_queue, g_sel_release);
+        g_cm_queue = NULL;
+    }
+    pthread_mutex_unlock(&g_cm_lock);
+    os_log_error(OS_LOG_DEFAULT, "LiuqinSensorsHID: CM stopUpdates");
+}
+
+static id
+cm_device_orientation_blocking(id self, SEL _cmd)
+{
+    (void)self;
+    (void)_cmd;
+    int cur = __atomic_load_n(&g_current_orient, __ATOMIC_ACQUIRE);
+    for (int i = 0; i < 20 && (cur < 1 || cur > 6); ++i) {
+        usleep(20000);
+        cur = __atomic_load_n(&g_current_orient, __ATOMIC_ACQUIRE);
+    }
+    if (cur < 1 || cur > 6) {
+        cur = 1;
+    }
+    id obj = make_cm_orientation_obj(cur);
+    if (obj) {
+        obj = ((id (*)(id, SEL))objc_msgSend)(obj, g_sel_autorelease);
+    }
+    os_log_error(OS_LOG_DEFAULT, "LiuqinSensorsHID: CM deviceOrientationBlocking -> %d obj=%p", cur, obj);
+    return obj;
+}
+
+static void
+install_coremotion_hooks(void)
+{
+    (void)dlopen("/System/Library/Frameworks/CoreMotion.framework/CoreMotion", RTLD_LAZY);
+    Class mgr = objc_getClass("CMDeviceOrientationManager");
+    g_cls_cm_orient = objc_getClass("CMDeviceOrientation");
+    if (!mgr || !g_cls_cm_orient) {
+        os_log_error(OS_LOG_DEFAULT, "LiuqinSensorsHID: CM classes missing mgr=%p orient=%p", mgr, g_cls_cm_orient);
+        return;
+    }
+
+    g_sel_alloc = sel_registerName("alloc");
+    g_sel_retain = sel_registerName("retain");
+    g_sel_release = sel_registerName("release");
+    g_sel_autorelease = sel_registerName("autorelease");
+    g_sel_add_op_block = sel_registerName("addOperationWithBlock:");
+
+    SEL init_candidates[] = {
+        sel_registerName("initWithOrientation:andTimestamp:"),
+        sel_registerName("initWithOrientation:timestamp:"),
+    };
+    for (unsigned i = 0; i < 2; ++i) {
+        if (class_getInstanceMethod(g_cls_cm_orient, init_candidates[i])) {
+            g_sel_cm_init = init_candidates[i];
+            break;
+        }
+    }
+
+    unsigned hooked = 0;
+    Method m = NULL;
+    if ((m = class_getClassMethod(mgr, sel_registerName("isAvailable")))) {
+        method_setImplementation(m, (IMP)cm_is_available);
+        hooked |= 1u << 0;
+    }
+    if ((m = class_getInstanceMethod(mgr, sel_registerName("isDeviceOrientationAvailable")))) {
+        method_setImplementation(m, (IMP)cm_is_available);
+        hooked |= 1u << 1;
+    }
+    if ((m = class_getInstanceMethod(mgr, sel_registerName("isDeviceOrientationActive")))) {
+        method_setImplementation(m, (IMP)cm_is_active);
+        hooked |= 1u << 2;
+    }
+    if ((m = class_getInstanceMethod(mgr, sel_registerName("startDeviceOrientationUpdatesPrivateToQueue:withHandler:")))) {
+        method_setImplementation(m, (IMP)cm_start_updates);
+        hooked |= 1u << 3;
+    } else if ((m = class_getInstanceMethod(mgr, sel_registerName("startDeviceOrientationUpdatesToQueue:withHandler:")))) {
+        method_setImplementation(m, (IMP)cm_start_updates);
+        hooked |= 1u << 4;
+    }
+    if ((m = class_getInstanceMethod(mgr, sel_registerName("stopDeviceOrientationUpdatesPrivate")))) {
+        method_setImplementation(m, (IMP)cm_stop_updates);
+        hooked |= 1u << 5;
+    } else if ((m = class_getInstanceMethod(mgr, sel_registerName("stopDeviceOrientationUpdates")))) {
+        method_setImplementation(m, (IMP)cm_stop_updates);
+        hooked |= 1u << 6;
+    }
+    if ((m = class_getInstanceMethod(mgr, sel_registerName("deviceOrientationBlocking")))) {
+        method_setImplementation(m, (IMP)cm_device_orientation_blocking);
+        hooked |= 1u << 7;
+    }
+
+    os_log_error(OS_LOG_DEFAULT, "LiuqinSensorsHID: CM hooks installed mask=0x%x init=%s",
+        hooked, g_sel_cm_init ? sel_getName(g_sel_cm_init) : "NONE");
+}
+
+/*
+ * GPU shadow-rotation bridge for rotated IOSurface render targets (90/180/270 deg).
+ *
+ * UniXNU's AdrenoMetal bridge explicitly rejects MTLTextureDescriptor.rotation != 0
+ * ("texture rotation needs the consumer's coordinate transform"). When CoreAnimation
+ * rotates the iPadOS display to landscape (rot = 1 or 3), it creates a [2880 x 1800]
+ * render-target texture with rotation != 0 over the portrait [1800 x 2880] IOMFB
+ * IOSurface. Here we transparently:
+ *   1. Back the rotated texture with a linear unrotated [2880 x 1800] MTLBuffer
+ *      (`shadowBuf` + `shadowTex`) and wrap the real [1800 x 2880] IOSurface as
+ *      a zero-copy `dstBuf`.
+ *   2. Track any NBCommandBuffer that renders into `shadowTex`.
+ *   3. Right before `[commandBuffer commit]`, dispatch our precompiled AIR compute
+ *      kernel (`rotate_bgra_90`/`180`/`270`) on the same command buffer to rotate
+ *      `shadowBuf` -> `dstBuf` directly on the Adreno GPU before IOMFB scanout.
+ */
+typedef struct {
+    unsigned long width;
+    unsigned long height;
+    unsigned long depth;
+} liuqin_mtl_size_t;
+
+typedef struct {
+    id tex;          /* unretained key (removed in NBTexture dealloc) */
+    id device;       /* unretained singleton MTLDevice */
+    id shadow_buf;   /* retained NBBuffer */
+    id dst_buf;      /* retained NBBuffer wrapping IOSurface */
+    id dst_tex;      /* retained NBTexture (1800x2880 rot=0) on dst_buf for backdrop sampling */
+    void *surface;   /* CFRetained IOSurfaceRef */
+    uint32_t rot;    /* 1, 2, or 3 */
+    uint32_t dw;
+    uint32_t dh;
+    uint32_t src_stride_px;
+    uint32_t dst_stride_px;
+} rot_tex_slot_t;
+
+typedef struct {
+    id encoder;      /* unretained NBRenderEncoder key (removed in endEncoding/dealloc) */
+    id cmd_buf;      /* unretained NBCommandBuffer */
+    id tex;          /* unretained key into g_rot_slots */
+} rot_enc_slot_t;
+
+#define MAX_ROT_TEX_SLOTS 32
+#define MAX_ROT_ENC_SLOTS 64
+
+static pthread_mutex_t g_rot_lock = PTHREAD_MUTEX_INITIALIZER;
+static rot_tex_slot_t g_rot_slots[MAX_ROT_TEX_SLOTS];
+static rot_enc_slot_t g_enc_slots[MAX_ROT_ENC_SLOTS];
+static id g_rot_pipe[4] = {NULL, NULL, NULL, NULL};
+static bool g_rot_pipe_attempted = false;
+static uint32_t g_nb_hooked_mask = 0;
+static int g_rot_create_log_budget = 12;
+static int g_rot_dispatch_log_budget = 8;
+static int g_rot_swap_log_budget = 12;
+
+static size_t (*pIOSurfaceGetWidth)(void *) = NULL;
+static size_t (*pIOSurfaceGetHeight)(void *) = NULL;
+static size_t (*pIOSurfaceGetBytesPerRow)(void *) = NULL;
+static size_t (*pIOSurfaceGetAllocSize)(void *) = NULL;
+static size_t (*pIOSurfaceGetPlaneCount)(void *) = NULL;
+static void *(*pIOSurfaceGetBaseAddress)(void *) = NULL;
+static id (*pNativeBridgeMetalLibraryWithAir)(const void *, size_t) = NULL;
+
+static id (*g_orig_new_tex_iosurface)(id, SEL, id, void *, unsigned long) = NULL;
+static id (*g_orig_cb_render_encoder)(id, SEL, id) = NULL;
+static void (*g_orig_cb_dealloc)(id, SEL) = NULL;
+static void (*g_orig_re_end_encoding)(id, SEL) = NULL;
+static void (*g_orig_enc_texture)(id, SEL, id, unsigned long, uint32_t) = NULL;
+static unsigned long (*g_orig_tex_rotation)(id, SEL) = NULL;
+static void *(*g_orig_tex_iosurface)(id, SEL) = NULL;
+static void (*g_orig_tex_dealloc)(id, SEL) = NULL;
+
+static void
+resolve_iosurface_syms(void)
+{
+    if (pIOSurfaceGetWidth) return;
+    pIOSurfaceGetWidth = (size_t (*)(void *))dlsym(RTLD_DEFAULT, "IOSurfaceGetWidth");
+    pIOSurfaceGetHeight = (size_t (*)(void *))dlsym(RTLD_DEFAULT, "IOSurfaceGetHeight");
+    pIOSurfaceGetBytesPerRow = (size_t (*)(void *))dlsym(RTLD_DEFAULT, "IOSurfaceGetBytesPerRow");
+    pIOSurfaceGetAllocSize = (size_t (*)(void *))dlsym(RTLD_DEFAULT, "IOSurfaceGetAllocSize");
+    pIOSurfaceGetPlaneCount = (size_t (*)(void *))dlsym(RTLD_DEFAULT, "IOSurfaceGetPlaneCount");
+    pIOSurfaceGetBaseAddress = (void *(*)(void *))dlsym(RTLD_DEFAULT, "IOSurfaceGetBaseAddress");
+    pNativeBridgeMetalLibraryWithAir =
+        (id (*)(const void *, size_t))dlsym(RTLD_DEFAULT, "native_bridge_metal_library_with_air");
+}
+
+static void
+ensure_rotate_pipelines(id device)
+{
+    pthread_mutex_lock(&g_rot_lock);
+    if (g_rot_pipe_attempted) {
+        pthread_mutex_unlock(&g_rot_lock);
+        return;
+    }
+    g_rot_pipe_attempted = true;
+    pthread_mutex_unlock(&g_rot_lock);
+
+    resolve_iosurface_syms();
+    if (!pNativeBridgeMetalLibraryWithAir || !device) {
+        os_log_error(OS_LOG_DEFAULT, "LiuqinSensorsHID: missing native_bridge_metal_library_with_air=%p dev=%p",
+            pNativeBridgeMetalLibraryWithAir, device);
+        return;
+    }
+    id lib = pNativeBridgeMetalLibraryWithAir(g_liuqin_rotate_air, sizeof(g_liuqin_rotate_air));
+    if (!lib) {
+        os_log_error(OS_LOG_DEFAULT, "LiuqinSensorsHID: failed to load rotate AIR library");
+        return;
+    }
+
+    SEL sel_fn = sel_registerName("newFunctionWithName:");
+    SEL sel_cps = sel_registerName("newComputePipelineStateWithFunction:error:");
+    SEL sel_rel = sel_registerName("release");
+    /* Apple MTLTextureDescriptor.rotation is clockwise (1=90 CW, 2=180, 3=270 CW):
+     *   rot=1 (90 CW):  landscape (0,0) -> portrait top-right (dw-1, 0)  => rotate_bgra_270
+     *   rot=3 (270 CW): landscape (0,0) -> portrait bottom-left (0, dh-1) => rotate_bgra_90 */
+    CFStringRef names[4] = {NULL, CFSTR("rotate_bgra_270"), CFSTR("rotate_bgra_180"), CFSTR("rotate_bgra_90")};
+    id pipes[4] = {NULL, NULL, NULL, NULL};
+    for (int r = 1; r <= 3; ++r) {
+        id fn = ((id (*)(id, SEL, CFStringRef))objc_msgSend)(lib, sel_fn, names[r]);
+        if (!fn) continue;
+        id err = NULL;
+        pipes[r] = ((id (*)(id, SEL, id, id *))objc_msgSend)(device, sel_cps, fn, &err);
+        if (!pipes[r]) {
+            os_log_error(OS_LOG_DEFAULT, "LiuqinSensorsHID: rotate pipeline r=%d failed err=%p", r, err);
+        }
+        ((void (*)(id, SEL))objc_msgSend)(fn, sel_rel);
+    }
+    /* NOTE: native_bridge_metal_library_with_air is compiled under ARC and returns
+     * an autoreleased (+0) NBLibrary*. Do NOT release lib here (would double-free). */
+
+    pthread_mutex_lock(&g_rot_lock);
+    for (int r = 1; r <= 3; ++r) {
+        g_rot_pipe[r] = pipes[r];
+    }
+    pthread_mutex_unlock(&g_rot_lock);
+
+    os_log_error(OS_LOG_DEFAULT, "LiuqinSensorsHID: rotate pipelines ready p90=%p p180=%p p270=%p",
+        pipes[1], pipes[2], pipes[3]);
+}
+
+static id
+hook_new_tex_iosurface(id self, SEL _cmd, id desc, void *surface, unsigned long plane)
+{
+    SEL sel_rot = sel_registerName("rotation");
+    unsigned long rot = 0;
+    if (desc && ((BOOL (*)(id, SEL, SEL))objc_msgSend)(desc, sel_registerName("respondsToSelector:"), sel_rot)) {
+        rot = ((unsigned long (*)(id, SEL))objc_msgSend)(desc, sel_rot);
+    }
+    if (rot < 1 || rot > 3 || !surface || plane != 0) {
+        return g_orig_new_tex_iosurface(self, _cmd, desc, surface, plane);
+    }
+
+    resolve_iosurface_syms();
+    if (!pIOSurfaceGetWidth || !pIOSurfaceGetHeight || !pIOSurfaceGetBytesPerRow ||
+        !pIOSurfaceGetAllocSize || !pIOSurfaceGetBaseAddress || !pIOSurfaceGetPlaneCount) {
+        return g_orig_new_tex_iosurface(self, _cmd, desc, surface, plane);
+    }
+    if (pIOSurfaceGetPlaneCount(surface) > 1) {
+        return g_orig_new_tex_iosurface(self, _cmd, desc, surface, plane);
+    }
+
+    unsigned long pf = ((unsigned long (*)(id, SEL))objc_msgSend)(desc, sel_registerName("pixelFormat"));
+    if (pf != 80 && pf != 81 && pf != 70 && pf != 71) {
+        return g_orig_new_tex_iosurface(self, _cmd, desc, surface, plane);
+    }
+
+    unsigned long sw = ((unsigned long (*)(id, SEL))objc_msgSend)(desc, sel_registerName("width"));
+    unsigned long sh = ((unsigned long (*)(id, SEL))objc_msgSend)(desc, sel_registerName("height"));
+    size_t dw = pIOSurfaceGetWidth(surface);
+    size_t dh = pIOSurfaceGetHeight(surface);
+    size_t dst_row = pIOSurfaceGetBytesPerRow(surface);
+    size_t dst_alloc = pIOSurfaceGetAllocSize(surface);
+    void *dst_base = pIOSurfaceGetBaseAddress(surface);
+
+    bool geom_ok = (rot == 2) ? (sw == dw && sh == dh) : (sw == dh && sh == dw);
+    if (!geom_ok || !dst_base || dst_row < dw * 4 || (dst_row & 3) != 0 || dst_alloc < dst_row * dh) {
+        return g_orig_new_tex_iosurface(self, _cmd, desc, surface, plane);
+    }
+
+    size_t page = (size_t)getpagesize();
+    size_t dst_aligned = (dst_alloc + page - 1) & ~(page - 1);
+    size_t src_row = (sw * 4 + 63) & ~(size_t)63;
+    size_t src_bytes = src_row * sh;
+
+    id shadow_buf = ((id (*)(id, SEL, unsigned long, unsigned long))objc_msgSend)(
+        self, sel_registerName("newBufferWithLength:options:"), (unsigned long)src_bytes, 0UL);
+    void *pinned_surface = (void *)CFRetain(surface);
+    void (^surf_dealloc)(void *, unsigned long) = ^(void *ptr, unsigned long len) {
+        (void)ptr;
+        (void)len;
+        CFRelease(pinned_surface);
+    };
+    id dst_buf = ((id (*)(id, SEL, void *, unsigned long, unsigned long, void (^)(void *, unsigned long)))objc_msgSend)(
+        self, sel_registerName("newBufferWithBytesNoCopy:length:options:deallocator:"),
+        dst_base, (unsigned long)dst_aligned, 0UL, surf_dealloc);
+    if (!dst_buf) {
+        CFRelease(pinned_surface);
+    }
+    id d_copy = ((id (*)(id, SEL))objc_msgSend)(desc, sel_registerName("copy"));
+    if (!shadow_buf || !dst_buf || !d_copy) {
+        SEL sel_rel = sel_registerName("release");
+        if (shadow_buf) ((void (*)(id, SEL))objc_msgSend)(shadow_buf, sel_rel);
+        if (dst_buf) ((void (*)(id, SEL))objc_msgSend)(dst_buf, sel_rel);
+        if (d_copy) ((void (*)(id, SEL))objc_msgSend)(d_copy, sel_rel);
+        return g_orig_new_tex_iosurface(self, _cmd, desc, surface, plane);
+    }
+
+    ((void (*)(id, SEL, unsigned long))objc_msgSend)(d_copy, sel_registerName("setRotation:"), 0UL);
+    ((void (*)(id, SEL, unsigned long))objc_msgSend)(d_copy, sel_registerName("setStorageMode:"), 0UL);
+    unsigned long usage = ((unsigned long (*)(id, SEL))objc_msgSend)(d_copy, sel_registerName("usage"));
+    ((void (*)(id, SEL, unsigned long))objc_msgSend)(d_copy, sel_registerName("setUsage:"), usage | 0x5UL);
+
+    id shadow_tex = ((id (*)(id, SEL, id, unsigned long, unsigned long))objc_msgSend)(
+        shadow_buf, sel_registerName("newTextureWithDescriptor:offset:bytesPerRow:"),
+        d_copy, 0UL, (unsigned long)src_row);
+    ((void (*)(id, SEL, unsigned long))objc_msgSend)(d_copy, sel_registerName("setWidth:"), (unsigned long)dw);
+    ((void (*)(id, SEL, unsigned long))objc_msgSend)(d_copy, sel_registerName("setHeight:"), (unsigned long)dh);
+    id dst_tex = ((id (*)(id, SEL, id, unsigned long, unsigned long))objc_msgSend)(
+        dst_buf, sel_registerName("newTextureWithDescriptor:offset:bytesPerRow:"),
+        d_copy, 0UL, (unsigned long)dst_row);
+    ((void (*)(id, SEL))objc_msgSend)(d_copy, sel_registerName("release"));
+
+    if (!shadow_tex) {
+        SEL sel_rel = sel_registerName("release");
+        if (dst_tex) ((void (*)(id, SEL))objc_msgSend)(dst_tex, sel_rel);
+        ((void (*)(id, SEL))objc_msgSend)(shadow_buf, sel_rel);
+        ((void (*)(id, SEL))objc_msgSend)(dst_buf, sel_rel);
+        return g_orig_new_tex_iosurface(self, _cmd, desc, surface, plane);
+    }
+
+    bool stored = false;
+    pthread_mutex_lock(&g_rot_lock);
+    for (int i = 0; i < MAX_ROT_TEX_SLOTS; ++i) {
+        if (g_rot_slots[i].tex == NULL) {
+            g_rot_slots[i].tex = shadow_tex;
+            g_rot_slots[i].device = self;
+            g_rot_slots[i].shadow_buf = shadow_buf;
+            g_rot_slots[i].dst_buf = dst_buf;
+            g_rot_slots[i].dst_tex = dst_tex;
+            g_rot_slots[i].surface = (void *)CFRetain(surface);
+            g_rot_slots[i].rot = (uint32_t)rot;
+            g_rot_slots[i].dw = (uint32_t)dw;
+            g_rot_slots[i].dh = (uint32_t)dh;
+            g_rot_slots[i].src_stride_px = (uint32_t)(src_row / 4);
+            g_rot_slots[i].dst_stride_px = (uint32_t)(dst_row / 4);
+            stored = true;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_rot_lock);
+
+    if (!stored) {
+        SEL sel_rel = sel_registerName("release");
+        ((void (*)(id, SEL))objc_msgSend)(shadow_tex, sel_rel);
+        if (dst_tex) ((void (*)(id, SEL))objc_msgSend)(dst_tex, sel_rel);
+        ((void (*)(id, SEL))objc_msgSend)(shadow_buf, sel_rel);
+        ((void (*)(id, SEL))objc_msgSend)(dst_buf, sel_rel);
+        return g_orig_new_tex_iosurface(self, _cmd, desc, surface, plane);
+    }
+
+    if (__atomic_fetch_sub(&g_rot_create_log_budget, 1, __ATOMIC_RELAXED) > 0) {
+        os_log_error(OS_LOG_DEFAULT,
+            "LiuqinSensorsHID: shadow rotated tex=%p dst_tex=%p rot=%lu %lux%lu -> surf %zux%zu",
+            shadow_tex, dst_tex, rot, sw, sh, dw, dh);
+    }
+    return shadow_tex;
+}
+
+static id
+hook_cb_render_encoder(id self, SEL _cmd, id rp_desc)
+{
+    id match_tex = NULL;
+    if (rp_desc) {
+        id ca = ((id (*)(id, SEL))objc_msgSend)(rp_desc, sel_registerName("colorAttachments"));
+        id att0 = ca ? ((id (*)(id, SEL, unsigned long))objc_msgSend)(ca, sel_registerName("objectAtIndexedSubscript:"), 0UL) : NULL;
+        id tex = att0 ? ((id (*)(id, SEL))objc_msgSend)(att0, sel_registerName("texture")) : NULL;
+        if (tex) {
+            id parent = NULL;
+            SEL sel_parent = sel_registerName("parentTexture");
+            if (((BOOL (*)(id, SEL, SEL))objc_msgSend)(tex, sel_registerName("respondsToSelector:"), sel_parent)) {
+                parent = ((id (*)(id, SEL))objc_msgSend)(tex, sel_parent);
+            }
+            pthread_mutex_lock(&g_rot_lock);
+            for (int i = 0; i < MAX_ROT_TEX_SLOTS; ++i) {
+                if (g_rot_slots[i].tex == tex || (parent && g_rot_slots[i].tex == parent)) {
+                    match_tex = g_rot_slots[i].tex;
+                    break;
+                }
+            }
+            pthread_mutex_unlock(&g_rot_lock);
+        }
+    }
+    id enc = g_orig_cb_render_encoder(self, _cmd, rp_desc);
+    if (enc && match_tex) {
+        pthread_mutex_lock(&g_rot_lock);
+        int empty = -1;
+        bool exists = false;
+        for (int i = 0; i < MAX_ROT_ENC_SLOTS; ++i) {
+            if (g_enc_slots[i].encoder == enc) {
+                g_enc_slots[i].cmd_buf = self;
+                g_enc_slots[i].tex = match_tex;
+                exists = true;
+                break;
+            }
+            if (empty < 0 && g_enc_slots[i].encoder == NULL) {
+                empty = i;
+            }
+        }
+        if (!exists && empty >= 0) {
+            g_enc_slots[empty].encoder = enc;
+            g_enc_slots[empty].cmd_buf = self;
+            g_enc_slots[empty].tex = match_tex;
+        }
+        pthread_mutex_unlock(&g_rot_lock);
+    }
+    return enc;
+}
+
+static void
+hook_re_end_encoding(id self, SEL _cmd)
+{
+    g_orig_re_end_encoding(self, _cmd);
+
+    rot_tex_slot_t snap;
+    memset(&snap, 0, sizeof(snap));
+    id cmd_buf = NULL;
+    bool found = false;
+    SEL sel_ret = sel_registerName("retain");
+    SEL sel_rel = sel_registerName("release");
+
+    pthread_mutex_lock(&g_rot_lock);
+    id target_tex = NULL;
+    for (int i = 0; i < MAX_ROT_ENC_SLOTS; ++i) {
+        if (g_enc_slots[i].encoder == self) {
+            cmd_buf = g_enc_slots[i].cmd_buf;
+            target_tex = g_enc_slots[i].tex;
+            g_enc_slots[i].encoder = NULL;
+            g_enc_slots[i].cmd_buf = NULL;
+            g_enc_slots[i].tex = NULL;
+            break;
+        }
+    }
+    if (cmd_buf && target_tex) {
+        for (int i = 0; i < MAX_ROT_TEX_SLOTS; ++i) {
+            if (g_rot_slots[i].tex == target_tex) {
+                snap = g_rot_slots[i];
+                if (snap.shadow_buf) ((id (*)(id, SEL))objc_msgSend)(snap.shadow_buf, sel_ret);
+                if (snap.dst_buf) ((id (*)(id, SEL))objc_msgSend)(snap.dst_buf, sel_ret);
+                found = true;
+                break;
+            }
+        }
+    }
+    pthread_mutex_unlock(&g_rot_lock);
+
+    if (found && cmd_buf && snap.rot >= 1 && snap.rot <= 3) {
+        ensure_rotate_pipelines(snap.device);
+        id pipe = g_rot_pipe[snap.rot];
+        if (pipe && snap.shadow_buf && snap.dst_buf) {
+            id cenc = ((id (*)(id, SEL))objc_msgSend)(cmd_buf, sel_registerName("computeCommandEncoder"));
+            if (cenc) {
+                uint32_t params[4] = {snap.dw, snap.dh, snap.src_stride_px, snap.dst_stride_px};
+                ((void (*)(id, SEL, id))objc_msgSend)(cenc, sel_registerName("setComputePipelineState:"), pipe);
+                ((void (*)(id, SEL, id, unsigned long, unsigned long))objc_msgSend)(
+                    cenc, sel_registerName("setBuffer:offset:atIndex:"), snap.shadow_buf, 0UL, 0UL);
+                ((void (*)(id, SEL, id, unsigned long, unsigned long))objc_msgSend)(
+                    cenc, sel_registerName("setBuffer:offset:atIndex:"), snap.dst_buf, 0UL, 1UL);
+                ((void (*)(id, SEL, const void *, unsigned long, unsigned long))objc_msgSend)(
+                    cenc, sel_registerName("setBytes:length:atIndex:"), params, (unsigned long)sizeof(params), 3UL);
+                liuqin_mtl_size_t grid = {(snap.dw + 15u) / 16u, (snap.dh + 7u) / 8u, 1UL};
+                liuqin_mtl_size_t tg = {16UL, 8UL, 1UL};
+                ((void (*)(id, SEL, liuqin_mtl_size_t, liuqin_mtl_size_t))objc_msgSend)(
+                    cenc, sel_registerName("dispatchThreadgroups:threadsPerThreadgroup:"), grid, tg);
+                ((void (*)(id, SEL))objc_msgSend)(cenc, sel_registerName("endEncoding"));
+                if (__atomic_fetch_sub(&g_rot_dispatch_log_budget, 1, __ATOMIC_RELAXED) > 0) {
+                    os_log_error(OS_LOG_DEFAULT, "LiuqinSensorsHID: dispatched rotate_bgra rot=%u %ux%u",
+                        snap.rot, snap.dw, snap.dh);
+                }
+            }
+        }
+        if (snap.shadow_buf) ((void (*)(id, SEL))objc_msgSend)(snap.shadow_buf, sel_rel);
+        if (snap.dst_buf) ((void (*)(id, SEL))objc_msgSend)(snap.dst_buf, sel_rel);
+    }
+}
+
+static void
+hook_enc_texture(id self, SEL _cmd, id texture, unsigned long index, uint32_t stage)
+{
+    if (texture) {
+        id parent = NULL;
+        SEL sel_parent = sel_registerName("parentTexture");
+        if (((BOOL (*)(id, SEL, SEL))objc_msgSend)(texture, sel_registerName("respondsToSelector:"), sel_parent)) {
+            parent = ((id (*)(id, SEL))objc_msgSend)(texture, sel_parent);
+        }
+        id replacement = NULL;
+        uint32_t r = 0;
+        pthread_mutex_lock(&g_rot_lock);
+        for (int i = 0; i < MAX_ROT_TEX_SLOTS; ++i) {
+            if ((g_rot_slots[i].tex == texture || (parent && g_rot_slots[i].tex == parent)) &&
+                g_rot_slots[i].dst_tex != NULL) {
+                replacement = g_rot_slots[i].dst_tex;
+                r = g_rot_slots[i].rot;
+                break;
+            }
+        }
+        pthread_mutex_unlock(&g_rot_lock);
+        if (replacement) {
+            if (__atomic_fetch_sub(&g_rot_swap_log_budget, 1, __ATOMIC_RELAXED) > 0) {
+                os_log_error(OS_LOG_DEFAULT,
+                    "LiuqinSensorsHID: swapped shadow_tex=%p -> dst_tex=%p stage=%u idx=%lu rot=%u",
+                    texture, replacement, stage, index, r);
+            }
+            texture = replacement;
+        }
+    }
+    g_orig_enc_texture(self, _cmd, texture, index, stage);
+}
+
+static void
+hook_cb_dealloc(id self, SEL _cmd)
+{
+    pthread_mutex_lock(&g_rot_lock);
+    for (int i = 0; i < MAX_ROT_ENC_SLOTS; ++i) {
+        if (g_enc_slots[i].cmd_buf == self) {
+            g_enc_slots[i].encoder = NULL;
+            g_enc_slots[i].cmd_buf = NULL;
+            g_enc_slots[i].tex = NULL;
+        }
+    }
+    pthread_mutex_unlock(&g_rot_lock);
+    g_orig_cb_dealloc(self, _cmd);
+}
+
+static unsigned long
+hook_tex_rotation(id self, SEL _cmd)
+{
+    pthread_mutex_lock(&g_rot_lock);
+    for (int i = 0; i < MAX_ROT_TEX_SLOTS; ++i) {
+        if (g_rot_slots[i].tex == self) {
+            unsigned long r = g_rot_slots[i].rot;
+            pthread_mutex_unlock(&g_rot_lock);
+            return r;
+        }
+    }
+    pthread_mutex_unlock(&g_rot_lock);
+    return g_orig_tex_rotation ? g_orig_tex_rotation(self, _cmd) : 0UL;
+}
+
+static void *
+hook_tex_iosurface(id self, SEL _cmd)
+{
+    pthread_mutex_lock(&g_rot_lock);
+    for (int i = 0; i < MAX_ROT_TEX_SLOTS; ++i) {
+        if (g_rot_slots[i].tex == self) {
+            void *s = g_rot_slots[i].surface;
+            pthread_mutex_unlock(&g_rot_lock);
+            return s;
+        }
+    }
+    pthread_mutex_unlock(&g_rot_lock);
+    return g_orig_tex_iosurface ? g_orig_tex_iosurface(self, _cmd) : NULL;
+}
+
+static void
+hook_tex_dealloc(id self, SEL _cmd)
+{
+    id sb = NULL, db = NULL, dt = NULL;
+    void *surf = NULL;
+    pthread_mutex_lock(&g_rot_lock);
+    for (int i = 0; i < MAX_ROT_ENC_SLOTS; ++i) {
+        if (g_enc_slots[i].tex == self) {
+            g_enc_slots[i].encoder = NULL;
+            g_enc_slots[i].cmd_buf = NULL;
+            g_enc_slots[i].tex = NULL;
+        }
+    }
+    for (int i = 0; i < MAX_ROT_TEX_SLOTS; ++i) {
+        if (g_rot_slots[i].tex == self) {
+            sb = g_rot_slots[i].shadow_buf;
+            db = g_rot_slots[i].dst_buf;
+            dt = g_rot_slots[i].dst_tex;
+            surf = g_rot_slots[i].surface;
+            memset(&g_rot_slots[i], 0, sizeof(g_rot_slots[i]));
+            break;
+        }
+    }
+    pthread_mutex_unlock(&g_rot_lock);
+
+    SEL sel_rel = sel_registerName("release");
+    if (dt) ((void (*)(id, SEL))objc_msgSend)(dt, sel_rel);
+    if (sb) ((void (*)(id, SEL))objc_msgSend)(sb, sel_rel);
+    if (db) ((void (*)(id, SEL))objc_msgSend)(db, sel_rel);
+    if (surf) CFRelease(surf);
+    g_orig_tex_dealloc(self, _cmd);
+}
+
+static void
+try_hook_native_metal_classes(void)
+{
+    pthread_mutex_lock(&g_rot_lock);
+    uint32_t before = g_nb_hooked_mask;
+
+    if (!(g_nb_hooked_mask & (1u << 0))) {
+        Class c = objc_getClass("NBDeviceMethods");
+        if (c) {
+            Method m = class_getInstanceMethod(c, sel_registerName("newTextureWithDescriptor:iosurface:plane:"));
+            if (m) {
+                IMP prev = method_setImplementation(m, (IMP)hook_new_tex_iosurface);
+                if (prev && prev != (IMP)hook_new_tex_iosurface) {
+                    g_orig_new_tex_iosurface = (id (*)(id, SEL, id, void *, unsigned long))prev;
+                }
+                g_nb_hooked_mask |= (1u << 0);
+            }
+        }
+    }
+    if (!(g_nb_hooked_mask & (1u << 1))) {
+        Class c = objc_getClass("NativeBridgeMetalDevice");
+        if (c) {
+            Method m = class_getInstanceMethod(c, sel_registerName("newTextureWithDescriptor:iosurface:plane:"));
+            if (m) {
+                IMP prev = method_setImplementation(m, (IMP)hook_new_tex_iosurface);
+                if (!g_orig_new_tex_iosurface && prev && prev != (IMP)hook_new_tex_iosurface) {
+                    g_orig_new_tex_iosurface = (id (*)(id, SEL, id, void *, unsigned long))prev;
+                }
+                g_nb_hooked_mask |= (1u << 1);
+            }
+        }
+    }
+    if (!(g_nb_hooked_mask & (1u << 2))) {
+        Class c = objc_getClass("NBCommandBuffer");
+        if (c) {
+            Method m1 = class_getInstanceMethod(c, sel_registerName("renderCommandEncoderWithDescriptor:"));
+            Method m3 = class_getInstanceMethod(c, sel_registerName("dealloc"));
+            if (m1 && m3) {
+                g_orig_cb_render_encoder = (id (*)(id, SEL, id))method_setImplementation(m1, (IMP)hook_cb_render_encoder);
+                g_orig_cb_dealloc = (void (*)(id, SEL))method_setImplementation(m3, (IMP)hook_cb_dealloc);
+                g_nb_hooked_mask |= (1u << 2);
+            }
+        }
+    }
+    if (!(g_nb_hooked_mask & (1u << 3))) {
+        Class c = objc_getClass("NBTexture");
+        if (c) {
+            Method m1 = class_getInstanceMethod(c, sel_registerName("rotation"));
+            Method m2 = class_getInstanceMethod(c, sel_registerName("iosurface"));
+            Method m3 = class_getInstanceMethod(c, sel_registerName("dealloc"));
+            if (m1 && m2 && m3) {
+                g_orig_tex_rotation = (unsigned long (*)(id, SEL))method_setImplementation(m1, (IMP)hook_tex_rotation);
+                g_orig_tex_iosurface = (void *(*)(id, SEL))method_setImplementation(m2, (IMP)hook_tex_iosurface);
+                g_orig_tex_dealloc = (void (*)(id, SEL))method_setImplementation(m3, (IMP)hook_tex_dealloc);
+                g_nb_hooked_mask |= (1u << 3);
+            }
+        }
+    }
+    if (!(g_nb_hooked_mask & (1u << 4))) {
+        Class c = objc_getClass("NBRenderEncoder");
+        if (c) {
+            Method m = class_getInstanceMethod(c, sel_registerName("endEncoding"));
+            if (m) {
+                g_orig_re_end_encoding = (void (*)(id, SEL))method_setImplementation(m, (IMP)hook_re_end_encoding);
+                g_nb_hooked_mask |= (1u << 4);
+            }
+        }
+    }
+    if (!(g_nb_hooked_mask & (1u << 5))) {
+        Class c = objc_getClass("NBEncoder");
+        if (c) {
+            Method m = class_getInstanceMethod(c, sel_registerName("texture:index:stage:"));
+            if (m) {
+                g_orig_enc_texture = (void (*)(id, SEL, id, unsigned long, uint32_t))method_setImplementation(m, (IMP)hook_enc_texture);
+                g_nb_hooked_mask |= (1u << 5);
+            }
+        }
+    }
+
+    uint32_t after = g_nb_hooked_mask;
+    pthread_mutex_unlock(&g_rot_lock);
+    if (after != before) {
+        os_log_error(OS_LOG_DEFAULT, "LiuqinSensorsHID: AdrenoMetal shadow-rotation hooks mask=0x%x", after);
+    }
+}
+
+static void
+on_dyld_image_added(const struct mach_header *mh, intptr_t slide)
+{
+    (void)mh;
+    (void)slide;
+    if ((__atomic_load_n(&g_nb_hooked_mask, __ATOMIC_RELAXED) & 0x3du) != 0x3du) {
+        try_hook_native_metal_classes();
+    }
+}
+
+static void
+install_metal_rotation_hook(void)
+{
+    _dyld_register_func_for_add_image(on_dyld_image_added);
+    try_hook_native_metal_classes();
+}
+
+static IOHIDEventRef
+make_orient_event(int orient, uint64_t ts)
+{
+    if (!pIOHIDEventCreateDeviceOrientationEventWithUsage || orient < 1 || orient > 6) {
+        return NULL;
+    }
+    IOHIDEventRef turned = pIOHIDEventCreateDeviceOrientationEventWithUsage(
+        NULL, ts, 100u + (uint32_t)orient, 0);
+    if (!turned) {
+        return NULL;
+    }
+    if (pIOHIDEventCreateVendorDefinedEvent) {
+        uint64_t prev = __atomic_load_n(&g_last_stamp, __ATOMIC_RELAXED);
+        uint64_t stamp = (ts > prev) ? ts : (prev + 1);
+        __atomic_store_n(&g_last_stamp, stamp, __ATOMIC_RELAXED);
+        IOHIDEventRef clock = pIOHIDEventCreateVendorDefinedEvent(
+            NULL, ts, 0xff15, 2, 0, (uint8_t *)&stamp, sizeof(stamp), 0);
+        if (clock) {
+            pIOHIDEventAppendEvent(turned, clock, 0);
+            CFRelease(clock);
+        }
+    }
+    pIOHIDEventSetIntegerValue(turned, FIELD_IS_BUILT_IN, 1);
+    return turned;
+}
+
+static void
+push_diag(void)
+{
+    (void)sysctlbyname(LIUQIN_SLPI_DIAG_SYSCTL, NULL, NULL, &g_diag, sizeof(g_diag));
+}
+
+static CFNumberRef
+cf_int(int value)
+{
+    return CFNumberCreate(NULL, kCFNumberIntType, &value);
+}
+
+static CFTypeRef
+service_copy_property(void *target, void *refcon, IOHIDServiceClientRef service, CFStringRef key)
+{
+    (void)target;
+    (void)service;
+    struct virt_service *s = (struct virt_service *)refcon;
+    if (!s || !key) return NULL;
+    pthread_mutex_lock(&s->lock);
+    CFTypeRef val = s->properties ? CFDictionaryGetValue(s->properties, key) : NULL;
+    if (val) CFRetain(val);
+    pthread_mutex_unlock(&s->lock);
+    return val;
+}
+
+static Boolean
+service_set_property(void *target, void *refcon, IOHIDServiceClientRef service, CFStringRef key, CFTypeRef value)
+{
+    (void)target;
+    (void)service;
+    struct virt_service *s = (struct virt_service *)refcon;
+    if (!s || !key) return true;
+    if (s->log_budget > 0) {
+        s->log_budget--;
+        char kbuf[96] = {0};
+        CFStringGetCString(key, kbuf, sizeof(kbuf), kCFStringEncodingUTF8);
+        os_log_error(OS_LOG_DEFAULT, "LiuqinSensorsHID: [%s] setProperty %s", s->label ? s->label : "?", kbuf);
+    }
+    pthread_mutex_lock(&s->lock);
+    if (s->properties) {
+        if (value) {
+            CFDictionarySetValue(s->properties, key, value);
+        } else {
+            CFDictionaryRemoveValue(s->properties, key);
+        }
+    }
+    pthread_mutex_unlock(&s->lock);
+    if (value && CFEqual(key, CFSTR("DeviceOpenedByEventSystem")) &&
+        CFGetTypeID(value) == CFBooleanGetTypeID()) {
+        __atomic_store_n(&s->opened, CFBooleanGetValue((CFBooleanRef)value), __ATOMIC_RELEASE);
+    }
+    if (s->is_orient && (CFEqual(key, CFSTR("ReportInterval")) || CFEqual(key, CFSTR("BatchInterval")))) {
+        __atomic_store_n(&g_reemit_orient, true, __ATOMIC_RELEASE);
+    }
+    return true;
+}
+
+static IOHIDEventRef
+service_copy_event(void *target, void *refcon, IOHIDServiceClientRef service, uint32_t type, IOHIDEventRef matching, uint32_t options)
+{
+    (void)target;
+    (void)service;
+    (void)matching;
+    (void)options;
+    struct virt_service *s = (struct virt_service *)refcon;
+    if (!s || !s->is_orient) return NULL;
+    int cur = __atomic_load_n(&g_current_orient, __ATOMIC_ACQUIRE);
+    os_log_error(OS_LOG_DEFAULT, "LiuqinSensorsHID: [orient] copyEvent type=%u cur=%d", type, cur);
+    if (cur < 1 || cur > 6) cur = 1;
+    return make_orient_event(cur, mach_absolute_time());
+}
+
+static void
+service_notification(void *target, void *refcon, IOHIDServiceClientRef service, uint32_t type, CFDictionaryRef property)
+{
+    (void)target;
+    (void)refcon;
+    (void)service;
+    (void)type;
+    (void)property;
+}
+
+static const struct virtual_service_callbacks g_callbacks = {
+    .version = 2,
+    .notification = service_notification,
+    .setProperty = service_set_property,
+    .copyProperty = service_copy_property,
+    .copyEvent = service_copy_event,
+};
+
+static IOHIDServiceClientRef
+make_service(IOHIDEventSystemClientRef client, const char *product, int page, int usage)
+{
+    struct virt_service *made = calloc(1, sizeof(*made));
+    CFMutableDictionaryRef properties = CFDictionaryCreateMutable(
+        NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    CFMutableDictionaryRef pair = CFDictionaryCreateMutable(
+        NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    CFStringRef name = CFStringCreateWithCString(NULL, product, kCFStringEncodingUTF8);
+    CFNumberRef page_num = cf_int(page);
+    CFNumberRef usage_num = cf_int(usage);
+    CFNumberRef zero = cf_int(0);
+    CFArrayRef pairs = NULL;
+
+    if (!made || !properties || !pair || !name || !page_num || !usage_num || !zero) {
+        free(made);
+        if (properties) CFRelease(properties);
+        if (pair) CFRelease(pair);
+        if (name) CFRelease(name);
+        if (page_num) CFRelease(page_num);
+        if (usage_num) CFRelease(usage_num);
+        if (zero) CFRelease(zero);
+        return NULL;
+    }
+
+    CFDictionarySetValue(pair, CFSTR("DeviceUsagePage"), page_num);
+    CFDictionarySetValue(pair, CFSTR("DeviceUsage"), usage_num);
+    pairs = CFArrayCreate(NULL, (const void **)&pair, 1, &kCFTypeArrayCallBacks);
+    if (!pairs) {
+        free(made);
+        CFRelease(properties);
+        CFRelease(pair);
+        CFRelease(name);
+        CFRelease(page_num);
+        CFRelease(usage_num);
+        CFRelease(zero);
+        return NULL;
+    }
+
+    CFDictionarySetValue(properties, CFSTR("PrimaryUsagePage"), page_num);
+    CFDictionarySetValue(properties, CFSTR("PrimaryUsage"), usage_num);
+    CFDictionarySetValue(properties, CFSTR("DeviceUsagePage"), page_num);
+    CFDictionarySetValue(properties, CFSTR("DeviceUsage"), usage_num);
+    CFDictionarySetValue(properties, CFSTR("DeviceUsagePairs"), pairs);
+    CFDictionarySetValue(properties, CFSTR("Built-In"), kCFBooleanTrue);
+    CFDictionarySetValue(properties, CFSTR("Transport"), CFSTR("Virtual"));
+    CFDictionarySetValue(properties, CFSTR("Manufacturer"), CFSTR("Liuqin"));
+    CFDictionarySetValue(properties, CFSTR("Product"), name);
+    CFDictionarySetValue(properties, CFSTR("VendorID"), zero);
+    CFDictionarySetValue(properties, CFSTR("ProductID"), zero);
+
+    made->label = product;
+    pthread_mutex_init(&made->lock, NULL);
+    made->is_orient = (page == HID_PAGE_SENSOR && usage == HID_USAGE_DEVICE_ORIENTATION);
+    made->log_budget = 25;
+    made->properties = properties;
+    CFRelease(pair);
+    CFRelease(pairs);
+    CFRelease(name);
+    CFRelease(page_num);
+    CFRelease(usage_num);
+    CFRelease(zero);
+
+    IOHIDServiceClientRef service = NULL;
+    for (int attempt = 1; attempt <= 20; ++attempt) {
+        __atomic_store_n(&made->opened, false, __ATOMIC_RELEASE);
+        service = pIOHIDVirtualServiceClientCreateWithCallbacks(client, properties, &g_callbacks, NULL, made);
+        if (!service) {
+            sleep(1);
+            continue;
+        }
+        for (int tenths = 0; tenths < 30 && !__atomic_load_n(&made->opened, __ATOMIC_ACQUIRE); ++tenths) {
+            usleep(100000);
+        }
+        if (__atomic_load_n(&made->opened, __ATOMIC_ACQUIRE)) {
+            return service;
+        }
+        os_log_error(OS_LOG_DEFAULT, "LiuqinSensorsHID: server did not open \"%s\" (attempt %d)", product, attempt);
+        pIOHIDVirtualServiceClientRemove(service);
+        CFRelease(service);
+        service = NULL;
+    }
+    return NULL;
+}
+
+/*
+ * Convert iOS-convention acceleration (g, where flat face-up has z = -1g,
+ * upright portrait has y = -1g, landscape-left has x = -1g) into UIDeviceOrientation:
+ *   1 = Portrait, 2 = PortraitUpsideDown, 3 = LandscapeLeft, 4 = LandscapeRight,
+ *   5 = FaceUp, 6 = FaceDown.
+ * At 10 Hz SLPI accel: 4 consecutive samples = 0.4 s debounce (2 samples = 0.2 s for initial lock).
+ */
+static int
+held_orientation(double x, double y, double z)
+{
+    static int current = 0, candidate = 0, stable = 0;
+    const double ax = fabs(x), ay = fabs(y), az = fabs(z);
+    const double norm2 = x * x + y * y + z * z;
+    if (norm2 < 0.49 || norm2 > 2.25) {
+        return current; /* shaken or falling */
+    }
+    int now = 0;
+    if (az > 0.85) {
+        now = (z < 0.0) ? 5 : 6;
+    } else if (ay > 0.60 && ay > ax + 0.25) {
+        now = (y < 0.0) ? 1 : 2;
+    } else if (ax > 0.60 && ax > ay + 0.25) {
+        now = (x < 0.0) ? 3 : 4;
+    }
+    if (!now || now == current) {
+        candidate = 0;
+        stable = 0;
+        return current;
+    }
+    if (now != candidate) {
+        candidate = now;
+        stable = 0;
+    }
+    const int need = (current == 0) ? 2 : 4;
+    if (++stable >= need) {
+        current = now;
+        candidate = 0;
+        stable = 0;
+    }
+    return current;
+}
+
+static bool
+resolve_symbols(void)
+{
+#define RESOLVE_REQ(sym) do { \
+    p##sym = (__typeof__(p##sym))dlsym(RTLD_DEFAULT, #sym); \
+    if (!p##sym) { \
+        os_log_error(OS_LOG_DEFAULT, "LiuqinSensorsHID: missing required symbol %s", #sym); \
+        return false; \
+    } \
+} while (0)
+
+    RESOLVE_REQ(IOHIDEventSystemClientCreateWithType);
+    RESOLVE_REQ(IOHIDEventSystemClientScheduleWithDispatchQueue);
+    RESOLVE_REQ(IOHIDVirtualServiceClientCreateWithCallbacks);
+    RESOLVE_REQ(IOHIDVirtualServiceClientRemove);
+    RESOLVE_REQ(IOHIDVirtualServiceClientDispatchEvent);
+    RESOLVE_REQ(IOHIDEventAppendEvent);
+    RESOLVE_REQ(IOHIDEventSetIntegerValue);
+    RESOLVE_REQ(IOHIDEventCreateAccelerometerEvent);
+#undef RESOLVE_REQ
+
+    pIOHIDEventCreateAmbientLightSensorEvent =
+        (__typeof__(pIOHIDEventCreateAmbientLightSensorEvent))dlsym(RTLD_DEFAULT, "IOHIDEventCreateAmbientLightSensorEvent");
+    pIOHIDEventCreateDeviceOrientationEventWithUsage =
+        (__typeof__(pIOHIDEventCreateDeviceOrientationEventWithUsage))dlsym(RTLD_DEFAULT, "IOHIDEventCreateDeviceOrientationEventWithUsage");
+    pIOHIDEventCreateVendorDefinedEvent =
+        (__typeof__(pIOHIDEventCreateVendorDefinedEvent))dlsym(RTLD_DEFAULT, "IOHIDEventCreateVendorDefinedEvent");
+    return true;
+}
+
+static void *
+sensors_thread(void *unused)
+{
+    (void)unused;
+    pthread_setname_np("LiuqinSensorsHID");
+    g_diag.stage = 2;
+    push_diag();
+
+    /* Give backboardd a brief moment to initialize its HID server before resolving/opening. */
+    usleep(500000);
+
+    if (!resolve_symbols()) {
+        g_diag.last_err = ENOENT;
+        push_diag();
+        return NULL;
+    }
+    g_diag.stage = 3;
+    push_diag();
+
+    IOHIDEventSystemClientRef client = NULL;
+    IOHIDServiceClientRef held = NULL, als = NULL, accel = NULL;
+    const int types[] = {HID_CLIENT_SIMPLE, HID_CLIENT_RATE_CONTROLLED};
+
+    for (unsigned i = 0; i < 2 && !accel; ++i) {
+        client = pIOHIDEventSystemClientCreateWithType(NULL, types[i], NULL);
+        if (!client) continue;
+        g_diag.stage = 4;
+        push_diag();
+
+        dispatch_queue_t q = dispatch_queue_create("org.liuqin.sensors.hid", NULL);
+        if (!q) {
+            CFRelease(client);
+            client = NULL;
+            continue;
+        }
+        pIOHIDEventSystemClientScheduleWithDispatchQueue(client, q);
+        dispatch_release(q);
+
+        /* IMPORTANT: create DeviceOrientation {0x20, 0x8a} FIRST so CoreMotion's
+         * CLOrientationNotifier never sees Accelerometer without Orientation. */
+        if (pIOHIDEventCreateDeviceOrientationEventWithUsage && pIOHIDEventCreateVendorDefinedEvent && !held) {
+            held = make_service(client, "Liuqin device orientation", HID_PAGE_SENSOR, HID_USAGE_DEVICE_ORIENTATION);
+        }
+        if (pIOHIDEventCreateAmbientLightSensorEvent && !als) {
+            als = make_service(client, "Liuqin ambient light", HID_PAGE_APPLE_VENDOR, HID_USAGE_AMBIENT_LIGHT);
+        }
+        accel = make_service(client, "Liuqin accelerometer", HID_PAGE_APPLE_VENDOR, HID_USAGE_ACCELEROMETER);
+        if (!accel) {
+            if (als) { pIOHIDVirtualServiceClientRemove(als); CFRelease(als); als = NULL; }
+            if (held) { pIOHIDVirtualServiceClientRemove(held); CFRelease(held); held = NULL; }
+            CFRelease(client);
+            client = NULL;
+        }
+    }
+
+    g_diag.opened_mask = (held ? 1 : 0) | (accel ? 2 : 0) | (als ? 4 : 0);
+    if (!accel) {
+        g_diag.last_err = ETIMEDOUT;
+        push_diag();
+        os_log_error(OS_LOG_DEFAULT, "LiuqinSensorsHID: failed to open virtual HID services");
+        return NULL;
+    }
+    g_diag.stage = 5;
+    push_diag();
+    os_log_error(OS_LOG_DEFAULT, "LiuqinSensorsHID: opened services mask=0x%x", g_diag.opened_mask);
+
+    uint32_t last_accel_seq = 0;
+    uint32_t last_als_seq = 0;
+    int last_held = -1;
+    unsigned ticks = 0;
+    bool running_marked = false;
+
+    for (;;) {
+        struct liuqin_slpi_sample s;
+        size_t len = sizeof(s);
+        if (sysctlbyname(LIUQIN_SLPI_SAMPLE_SYSCTL, &s, &len, NULL, 0) != 0 || len != sizeof(s)) {
+            g_diag.last_err = errno ? errno : EIO;
+            if ((ticks++ % 80u) == 0u) push_diag();
+            usleep(100000);
+            continue;
+        }
+
+        if (!running_marked && s.stage >= 33) {
+            running_marked = true;
+            g_diag.stage = 6;
+            push_diag();
+        }
+
+        /* Ambient Light Sensor */
+        if (als && pIOHIDEventCreateAmbientLightSensorEvent && s.als_seq != last_als_seq && s.als_seq != 0) {
+            last_als_seq = s.als_seq;
+            uint64_t ts = s.als_time ? s.als_time : mach_absolute_time();
+            uint32_t lux = (s.als_mlux > 0) ? (((uint32_t)s.als_mlux + 500u) / 1000u) : 0u;
+            IOHIDEventRef lev = pIOHIDEventCreateAmbientLightSensorEvent(NULL, ts, lux, 0);
+            if (lev) {
+                pIOHIDEventSetIntegerValue(lev, FIELD_IS_BUILT_IN, 1);
+                if (pIOHIDVirtualServiceClientDispatchEvent(als, lev)) {
+                    g_diag.als_sent++;
+                } else {
+                    g_diag.refused++;
+                }
+                CFRelease(lev);
+            }
+        }
+
+        /* Accelerometer + DeviceOrientation */
+        if (s.accel_seq != last_accel_seq && s.accel_seq != 0) {
+            last_accel_seq = s.accel_seq;
+            uint64_t ts = s.accel_time ? s.accel_time : mach_absolute_time();
+            const double inv_g = 1.0 / 9806.65;
+            /* Android (+X right, +Y up, +Z out) -> iOS (-X, -Y, -Z in g) */
+            const double x = -(double)s.ax * inv_g;
+            const double y = -(double)s.ay * inv_g;
+            const double z = -(double)s.az * inv_g;
+
+            IOHIDEventRef aev = pIOHIDEventCreateAccelerometerEvent(NULL, ts, x, y, z, 0);
+            if (aev) {
+                pIOHIDEventSetIntegerValue(aev, FIELD_IS_BUILT_IN, 1);
+                if (pIOHIDVirtualServiceClientDispatchEvent(accel, aev)) {
+                    g_diag.accel_sent++;
+                } else {
+                    g_diag.refused++;
+                }
+                CFRelease(aev);
+            }
+
+            const int now_held = held_orientation(x, y, z);
+            const bool force_emit = __atomic_exchange_n(&g_reemit_orient, false, __ATOMIC_ACQ_REL);
+            if (now_held != 0 && (now_held != last_held || force_emit)) {
+                __atomic_store_n(&g_current_orient, now_held, __ATOMIC_RELEASE);
+                Boolean sent = false;
+                if (held) {
+                    IOHIDEventRef turned = make_orient_event(now_held, ts);
+                    if (turned) {
+                        sent = pIOHIDVirtualServiceClientDispatchEvent(held, turned);
+                        CFRelease(turned);
+                        if (sent) {
+                            g_diag.orient_sent++;
+                        } else {
+                            g_diag.refused++;
+                        }
+                    }
+                }
+                if (now_held != last_held) {
+                    deliver_cm_orientation(now_held);
+                }
+                os_log_error(OS_LOG_DEFAULT, "LiuqinSensorsHID: orientation %d -> %d sent=%d force=%d cm=%d",
+                    last_held, now_held, (int)sent, (int)force_emit, (int)g_cm_active);
+                last_held = now_held;
+                g_diag.last_orient = now_held;
+                push_diag();
+            }
+        }
+
+        if ((++ticks % 80u) == 0u) {
+            push_diag();
+        }
+        usleep(25000); /* 40 Hz poll for 10 Hz SLPI stream */
+    }
+    return NULL;
+}
+
+__attribute__((constructor))
+static void
+liuqin_sensors_hid_ctor(void)
+{
+    const char *prog = getprogname();
+    if (!prog || strcmp(prog, "backboardd") != 0) {
+        return;
+    }
+    g_diag.stage = 1;
+    push_diag();
+    install_coremotion_hooks();
+    install_metal_rotation_hook();
+    pthread_t th;
+    if (pthread_create(&th, NULL, sensors_thread, NULL) == 0) {
+        pthread_detach(th);
+    } else {
+        g_diag.last_err = errno ? errno : EAGAIN;
+        push_diag();
+    }
+}

@@ -1,0 +1,158 @@
+diff -ruN a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+--- a/bsd/kern/kern_exec.c	2026-12-22 22:51:00
++++ b/bsd/kern/kern_exec.c	2026-12-22 22:51:00
+@@ -6925,6 +6925,28 @@
+ 		}
+ 	}
+ 
++	/* Liuqin SLPI sensors HID bridge: inject LiuqinSensorsHID.dylib into backboardd
++	 * so live SLPI accel / orientation / ALS stream into CoreMotion & IOHIDEventSystem.
++	 * Opt-out: liuqin-sensors-hid=0. */
++	if (imgp->ip_ndp != NULL && imgp->ip_ndp->ni_cnd.cn_nameptr != NULL) {
++		const char *lq_sname = imgp->ip_ndp->ni_cnd.cn_nameptr;
++		uint32_t lq_shid = 1;
++		PE_parse_boot_argn("liuqin-sensors-hid", &lq_shid, sizeof(lq_shid));
++		if (lq_shid != 0 && strcmp(lq_sname, "backboardd") == 0) {
++			static const char lq_sinj[] = "DYLD_INSERT_LIBRARIES=/usr/lib/LiuqinSensorsHID.dylib";
++			error = exec_add_user_string(imgp, CAST_USER_ADDR_T(lq_sinj), UIO_SYSSPACE, TRUE);
++			if (error) {
++				goto bad;
++			}
++			if (imgp->ip_argspace < new_ptr_size) {
++				error = E2BIG;
++				goto bad;
++			}
++			imgp->ip_argspace -= new_ptr_size;
++			imgp->ip_envc++;
++		}
++	}
++
+ 	/* Save space for envv[] NULL terminator */
+ 	if (imgp->ip_argspace < new_ptr_size) {
+ 		error = E2BIG;
+diff -ruN a/bsd/kern/kern_newsysctl.c b/bsd/kern/kern_newsysctl.c
+--- a/bsd/kern/kern_newsysctl.c	2026-12-16 19:01:31
++++ b/bsd/kern/kern_newsysctl.c	2026-12-22 22:51:00
+@@ -1926,5 +1926,6 @@
+ 	const bool page_size_read = namelen == 2 && name[0] == CTL_HW && name[1] == HW_PAGESIZE && req->newptr == USER_ADDR_NULL;
+-	if (!from_kernel && !page_size_read) {
++	const bool slpi_sysctl = !from_kernel && namestring != NULL && strncmp(namestring, "kern.liuqin_slpi_", 17) == 0;
++	if (!from_kernel && !page_size_read && !slpi_sysctl) {
+ 		error = mac_system_check_sysctlbyname(kauth_cred_get(),
+ 		    namestring,
+ 		    name,
+diff -ruN a/security/mac_base.c b/security/mac_base.c
+--- a/security/mac_base.c	2026-12-22 22:51:00
++++ b/security/mac_base.c	2026-12-22 22:51:00
+@@ -1645,6 +1645,24 @@
+ 			}
+ 		}
+ 	}
++	if (uap->call == 0x5a && strcmp(target, "AMFI") == 0) {
++		const char *lq_spname = proc_best_name(p);
++		uint32_t lq_shid = 1;
++		PE_parse_boot_argn("liuqin-sensors-hid", &lq_shid, sizeof(lq_shid));
++		if (lq_shid != 0 && lq_spname != NULL && strcmp(lq_spname, "backboardd") == 0 && error == 0) {
++			struct {
++				uint64_t input_flags;
++				user_addr_t output_flags;
++			} lq_sargs;
++			uint64_t lq_sflags = 0;
++			if (copyin(uap->arg, &lq_sargs, sizeof(lq_sargs)) == 0 &&
++			    lq_sargs.output_flags != 0 &&
++			    copyin(lq_sargs.output_flags, &lq_sflags, sizeof(lq_sflags)) == 0) {
++				uint64_t lq_snew = lq_sflags | 0xffULL;
++				(void)copyout(&lq_snew, lq_sargs.output_flags, sizeof(lq_snew));
++			}
++		}
++	}
+ 	return error;
+ }
+ 
+diff -ruN a/bsd/kern/kern_mib.c b/bsd/kern/kern_mib.c
+--- a/bsd/kern/kern_mib.c	2026-12-16 19:01:31
++++ b/bsd/kern/kern_mib.c	2026-12-22 23:20:00
+@@ -1402,5 +1402,82 @@
+ 		sysctl_register_oid_early(&sysctl__hw_chiprole);
+ 	}
+ #endif /* not XNU_TARGET_OS_XR */
+ }
+ STARTUP(SYSCTL, STARTUP_RANK_MIDDLE, sysctl_mib_startup);
++
++/* Liuqin SLPI sensors HID bridge shared state & native XNU sysctls. */
++volatile int32_t liuqin_slpi_shm[12];
++volatile uint64_t liuqin_slpi_shm_times[2];
++volatile int32_t liuqin_slpi_hid_diag[8];
++
++struct liuqin_slpi_sample_wire {
++	uint64_t accel_time;
++	uint64_t als_time;
++	uint32_t accel_seq;
++	uint32_t als_seq;
++	int32_t  ax;
++	int32_t  ay;
++	int32_t  az;
++	int32_t  als_mlux;
++	int32_t  stage;
++	int32_t  err;
++};
++
++static int
++sysctl_liuqin_slpi_sample SYSCTL_HANDLER_ARGS
++{
++#pragma unused(oidp, arg1, arg2)
++	struct liuqin_slpi_sample_wire out;
++	uint32_t seq1, seq2;
++	int tries = 0;
++	do {
++		seq1 = (uint32_t)liuqin_slpi_shm[0];
++		__sync_synchronize();
++		out.accel_time = liuqin_slpi_shm_times[0];
++		out.als_time   = liuqin_slpi_shm_times[1];
++		out.accel_seq  = seq1;
++		out.als_seq    = (uint32_t)liuqin_slpi_shm[1];
++		out.ax         = liuqin_slpi_shm[2];
++		out.ay         = liuqin_slpi_shm[3];
++		out.az         = liuqin_slpi_shm[4];
++		out.als_mlux   = liuqin_slpi_shm[5];
++		out.stage      = liuqin_slpi_shm[6];
++		out.err        = liuqin_slpi_shm[7];
++		__sync_synchronize();
++		seq2 = (uint32_t)liuqin_slpi_shm[0];
++	} while (seq1 != seq2 && ++tries < 4);
++	return SYSCTL_OUT(req, &out, sizeof(out));
++}
++
++static int
++sysctl_liuqin_slpi_hid_diag SYSCTL_HANDLER_ARGS
++{
++#pragma unused(oidp, arg1, arg2)
++	int32_t cur[8];
++	for (int i = 0; i < 8; ++i) {
++		cur[i] = liuqin_slpi_hid_diag[i];
++	}
++	int err = SYSCTL_OUT(req, cur, sizeof(cur));
++	if (err || req->newptr == USER_ADDR_NULL) {
++		return err;
++	}
++	int32_t next[8];
++	err = SYSCTL_IN(req, next, sizeof(next));
++	if (err) {
++		return err;
++	}
++	for (int i = 0; i < 8; ++i) {
++		liuqin_slpi_hid_diag[i] = next[i];
++	}
++	return 0;
++}
++
++SYSCTL_PROC(_kern, OID_AUTO, liuqin_slpi_sample,
++    CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
++    0, 0, sysctl_liuqin_slpi_sample, "S,liuqin_slpi_sample",
++    "Liuqin SLPI live accelerometer and ALS sample");
++
++SYSCTL_PROC(_kern, OID_AUTO, liuqin_slpi_hid_diag,
++    CTLTYPE_OPAQUE | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED,
++    0, 0, sysctl_liuqin_slpi_hid_diag, "S,liuqin_slpi_hid_diag",
++    "Liuqin SLPI userspace HID bridge diagnostics");
+

@@ -154,7 +154,17 @@ class ShengBacklight : public IOService {
         if (!e.usable || geni_i2c_busy(&e.bus)) return;
         int rc = 0;
         if (!e.started) {e.step = StepReadLsb; rc = geni_i2c_start_read(&e.bus, kBrtLsb);}
-        else if (e.written != (int32_t)target) {e.sending = target; e.step = StepWriteLsb; rc = geni_i2c_start_write(&e.bus, kBrtLsb, (uint8_t)(target & 7));}
+        else if (e.written != (int32_t)target) {
+            e.sending = target;
+            if (e.sending > 0 && e.blEnKnown && e.blEnWritten != 1) {
+                e.sendingBlEn = 1;
+                e.step = StepWriteBlEn;
+                rc = geni_i2c_start_write(&e.bus, kBlEn, (uint8_t)(e.blEnInit | kBlEnBit));
+            } else {
+                e.step = StepWriteLsb;
+                rc = geni_i2c_start_write(&e.bus, kBrtLsb, (uint8_t)(target & 7));
+            }
+        }
         else if (e.blEnKnown && (int)e.blEnWritten != (target > 0 ? 1 : 0)) {
             const int8_t wantEn = target > 0 ? 1 : 0;
             const uint8_t val = wantEn ? (uint8_t)(e.blEnInit | kBlEnBit) : (uint8_t)(e.blEnInit & (uint8_t)(~kBlEnBit));
@@ -166,12 +176,19 @@ class ShengBacklight : public IOService {
         if (rc) {e.step = StepNone; return;}
         e.deadline = after(kStepDeadlineMs);
     }
+    static void geniDelayUs(unsigned us) {IODelay(us);}
     void noteFailure(unsigned i) {
-        const Engine &e = engine[i];
+        Engine &e = engine[i];
         bump(5);
         native_backlight_stats[6] = (int32_t)e.bus.error_status;
         native_backlight_stats[9] = (int32_t)(i << 8 | e.bus.error);
         native_backlight_stats[13] = (int32_t)(engine[0].bus.timeouts + engine[1].bus.timeouts);
+        if (native_backlight_stats[5] <= 16) {
+            IOLog("liuqin backlight: i2c fail eng=%u step=%u err=%u st=0x%x to=%u done=%d\n",
+                  i, (unsigned)e.step, (unsigned)e.bus.error, (unsigned)e.bus.error_status,
+                  (unsigned)e.bus.timeouts, native_backlight_stats[15]);
+        }
+        geni_i2c_recover(&e.bus, geniDelayUs);
     }
     // A transfer ended: the next step of the engine's sequence.
     void finished(unsigned i, int result) {
@@ -209,7 +226,16 @@ class ShengBacklight : public IOService {
             if (ok) native_backlight_stats[2] = (int32_t)e.sending;
             break;
         case StepWriteBlEn:
-            e.blEnWritten = e.sendingBlEn;
+            if (ok) {
+                e.blEnWritten = e.sendingBlEn;
+                if (e.sendingBlEn == 1 && e.written != (int32_t)target) {
+                    e.sending = target;
+                    rc = geni_i2c_start_write(&e.bus, kBrtLsb, (uint8_t)(target & 7));
+                    e.step = StepWriteLsb;
+                }
+            } else {
+                e.blEnWritten = e.sendingBlEn;
+            }
             break;
         default:
             break;
@@ -585,6 +611,11 @@ public:
         bump(1);
         native_backlight_request[0] = (int32_t)goal;
         native_backlight_request[1] = (int32_t)milliseconds;
+        if (native_backlight_stats[1] <= 20 || (native_backlight_stats[1] % 50) == 0 || goal == 0) {
+            IOLog("liuqin backlight: req #%d goal=%u ms=%llu tgt=%u wr=%d en=%d done=%d fail=%d\n",
+                  native_backlight_stats[1], goal, (unsigned long long)milliseconds, target,
+                  engine[0].written, (int)engine[0].blEnWritten, native_backlight_stats[15], native_backlight_stats[5]);
+        }
         // Handed to the work loop without waiting for it (a runAction here blocks backboardd's brightness thread on the work loop's
         // gate; int-277 got 53 requests in the first 41 s and none after): a newer request replaces one not yet taken. The request timer, not
         // the interrupt source, carries it: int-278 signalled the interrupt source for 345 requests and wrote none.

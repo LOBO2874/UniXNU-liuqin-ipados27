@@ -86,7 +86,7 @@ extern uint32_t system_inshutdown __attribute__((weak_import));
 static volatile int shutdown_seen;
 // v7 switches (boot args): halt-hold=1 stops before SYSTEM_OFF; halt-hold=2 stops after a refused SYSTEM_OFF (default);
 // halt-hold=0 never holds. autohalt=<s> requests kPEHaltCPU that many seconds after boot.
-static uint32_t halt_hold = 2, autohalt_s;
+static uint32_t halt_hold = 2, autohalt_s, reboot_fastboot;
 // Diagnostic (shutdown-becomes-restart): what the last halt request did, readable from a debugger or a later log.
 volatile int32_t boot_power_diag[4];   // [0] request type, [1] mark rc, [2] PSCI status, [3] stage
 static int platform_off_available, platform_reset_available;
@@ -117,6 +117,14 @@ static int platform_halt_restart(unsigned type) {
   if ((type == kPEPanicRestartCPU || type == kPEPanicRestartCPUNoCallouts) && in_shutdown) {
     if (&boot_log_panic_flush) boot_log_panic_flush();
     if (&sheng_display_standby_notify) sheng_display_standby_notify(true);
+    if (reboot_fastboot) {
+      if (halt_maps_ready) {
+        uint8_t before = 0xff, after = 0xff;
+        int rc = br_set_bootloader(halt_maps.obs, halt_maps.chn, &halt_maps.a, halt_maps.f.apid, &before, &after);
+        IOLog("[power] reboot-fastboot (in-shutdown panic): cell %02x -> %02x rc=%d\n", before, after, rc);
+      }
+      if (platform_reset_available) return platform_power_invoke(BootPowerReset);
+    }
     if (platform_off_available) return platform_power_invoke(BootPowerOff);
     for (;;) __asm__ volatile("wfe");
   }
@@ -148,6 +156,12 @@ static int platform_halt_restart(unsigned type) {
       for (;;) __asm__ volatile("wfe");
     }
   }
+  if (reboot_fastboot && halt_maps_ready &&
+      (type == kPERestartCPU || type == kPEPanicRestartCPU || type == kPEPanicRestartCPUNoCallouts)) {
+    uint8_t before = 0xff, after = 0xff;
+    int rc = br_set_bootloader(halt_maps.obs, halt_maps.chn, &halt_maps.a, halt_maps.f.apid, &before, &after);
+    IOLog("[power] reboot-fastboot: cell %02x -> %02x rc=%d\n", before, after, rc);
+  }
   return boot_power_dispatch(type, platform_off_available, platform_reset_available,
                              platform_power_invoke);
 }
@@ -160,6 +174,7 @@ static void autohalt_thread(void *arg, wait_result_t wr) {
 void boot_reset_install_platform(void) {
   PE_parse_boot_argn("halt-hold", &halt_hold, sizeof halt_hold);
   PE_parse_boot_argn("autohalt", &autohalt_s, sizeof autohalt_s);
+  PE_parse_boot_argn("reboot-fastboot", &reboot_fastboot, sizeof reboot_fastboot);
   if (autohalt_s) {
     thread_t t;
     if (kernel_thread_start_priority(autohalt_thread, NULL, BASEPRI_KERNEL, &t) == KERN_SUCCESS) thread_deallocate(t);
@@ -169,6 +184,11 @@ void boot_reset_install_platform(void) {
   if (!halt_maps_rc && halt_maps.f.owner != halt_maps.a.ee) halt_maps_rc = 5;
   halt_maps_ready = !halt_maps_rc;
   IOLog("[power] halt maps rc=%d apid=%d\n", halt_maps_rc, halt_maps.f.apid);
+  if (reboot_fastboot && halt_maps_ready) {
+    uint8_t before = 0xff, after = 0xff;
+    int rc = br_set_bootloader(halt_maps.obs, halt_maps.chn, &halt_maps.a, halt_maps.f.apid, &before, &after);
+    IOLog("[power] reboot-fastboot boot-mark: cell %02x -> %02x rc=%d\n", before, after, rc);
+  }
   platform_off_available = (int32_t)psci(PsciFeatures, BootPowerOff) >= 0;
   platform_reset_available = (int32_t)psci(PsciFeatures, BootPowerReset) >= 0;
   int (*expected)(unsigned) = NULL;

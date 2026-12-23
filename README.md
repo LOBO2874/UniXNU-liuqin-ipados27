@@ -45,6 +45,11 @@ Using the wrong vendor firmware causes left/right half-screen touch inversion; s
 3. **Initialize persistent APFS Data once**: pass `data-reset=1` on the first boot, then boot normally with `data-persist=2`.
 4. **Standalone installation (optional)**: back up stock `boot_a` first and verify its SHA-256 before flashing `fastboot flash boot_a boot.img`.
 
+### Developer Debugging Options (Opt-in)
+
+- **Apple DeveloperDiskImage & Remote Control**: Mounting the official `DeveloperDiskImage` (`pymobiledevice3 mounter auto-mount`), remote screenshots (`dvt screenshot`), app launch (`dvt launch`), and native HID touch input (`core-device hid tap`) work out of the box, with a stable Wi-Fi MAC / UDID across reboots (no repeated "Trust This Computer" prompts).
+- **Auto-Reboot to Fastboot (`reboot-fastboot=1`, off by default)**: Disabled in `board.toml` so daily-driver builds reboot normally. For unattended local testing, append `reboot-fastboot=1` to `boot-args` (for example in your local test image's `unixnu.toml`): this pre-arms the PMIC SDAM `0x48` bootloader flag so `pymobiledevice3 diagnostics restart` (or a kernel panic) automatically lands back in Fastboot without pressing volume buttons.
+
 ---
 
 ## 简体中文
@@ -84,6 +89,11 @@ Using the wrong vendor firmware causes left/right half-screen touch inversion; s
    ```
 2. **首次初始化 APFS 数据卷**：首次启动带 `data-reset=1`，完成后切回 `data-persist=2` 保留数据。
 3. **可选刷入 `boot_a` 实现脱离电脑独立启动**：务必先备份原厂 `boot_a` 并校验 SHA-256，再执行 `fastboot flash boot_a boot.img`。随时刷回备份的 `boot_a.img` 即可恢复 HyperOS。
+
+### 开发者调试选项（默认关闭，按需开启）
+
+- **官方开发者镜像与远程调试**：开箱支持通过 `pymobiledevice3` 自动挂载官方 `DeveloperDiskImage`（`mounter auto-mount`），进行远程截屏（`dvt screenshot`）、启动应用（`dvt launch`）和原生点击控制（`core-device hid tap`）；同时已固定 Wi-Fi 网卡 MAC 地址，重启后设备 UDID 不再变化，无需重复点击「信任此电脑」。
+- **重启自动进 Fastboot（`reboot-fastboot=1`，默认关闭）**：`board.toml` 中默认**不开启**，不影响日常正常重启。如果你在做自动化调试、希望免按音量键自动回到 Fastboot，可在本地测试镜像的启动参数（如 `unixnu.toml` 的 `boot-args`）中手动追加 `reboot-fastboot=1`——开启后会在开机阶段预写高通 PMIC SDAM `0x48` 引导标记，之后执行 `pymobiledevice3 diagnostics restart`（或内核异常重启）都会自动落回 Fastboot 模式。
 
 ## References / 参考链接
 

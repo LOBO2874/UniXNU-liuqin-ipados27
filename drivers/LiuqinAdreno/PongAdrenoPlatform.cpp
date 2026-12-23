@@ -1,4 +1,4 @@
-successfully downloaded text file (SHA: 906e249f2bbeec2c995381e10b58b5dc61d8a972)/* SPDX-License-Identifier: BSD-2-Clause-Patent */
+/* SPDX-License-Identifier: BSD-2-Clause-Patent */
 /* SM8475 (Xiaomi Pad 6 Pro / liuqin) Adreno 730 cold GMU + CP bring-up.
  * Uses APSS DRV2 active TCS3 (AdspProbe uses TCS1), QSMMU V500 (ACTLR 0x32b),
  * Cape GPUCC LUCID_OLE PLLs, and Xiaomi liuqin-signed PAS13 ZAP firmware. */
@@ -24,8 +24,6 @@ extern "C" const size_t PongAdrenoGmuFirmwareBytes;
  * [1]=last_result, [2]=gmu_core_ver, [3]=gmu_hfi_ver, [4]=hz_mhz, [5]=metal_stage, [6]=metal_status, [7]=metal_reg */
 extern "C" {
 volatile uint32_t native_liuqin_gpu_stats[8];
-extern volatile uint32_t native_adreno_io_coherent;
-extern volatile uint32_t native_adreno_owned_coherent;
 char native_liuqin_gpu_phase[64];
 char native_liuqin_gpu_log[2048];
 extern volatile uint32_t native_gpu_dcvs[15];
@@ -33,6 +31,7 @@ extern volatile uint32_t native_gpu_dcvs[15];
 extern volatile uint8_t native_thermal_cap[2] __attribute__((weak_import));
 extern volatile uint32_t native_hid_input_events[8] __attribute__((weak_import));
 extern volatile int32_t native_backlight_stats[16] __attribute__((weak_import));
+extern volatile uint32_t native_adreno_io_coherent, native_adreno_owned_coherent;
 }
 
 namespace {
